@@ -146,10 +146,10 @@ fn install(mut pending: PendingApp, fonts: Vec<Vec<u8>>) -> Result<(), JsValue> 
         .app;
     let now = Instant::now();
     let rt = app.rt_mut();
-    super::input::configure_web_runtime(rt, now);
+    super::input::configure_runtime_defaults(rt, now);
     crate::render::cpu_boot::attach_text(&mut rt.text.atlas);
     super::draw::sync_rt_cpu(rt, None);
-    super::input::configure_runtime_policies(rt);
+    super::input::configure_input_policies(rt);
     shared.set_visible(get(&host, "visible").is_truthy());
     app.set_window_focus(get(&host, "focused").is_truthy());
     let session = Rc::new(RefCell::new(Session {
