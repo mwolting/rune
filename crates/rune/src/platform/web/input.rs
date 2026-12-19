@@ -108,6 +108,12 @@ extern "C" {
     pub(super) fn exit_pointer_lock(handle: &JsValue);
 }
 
+pub(super) fn configure_web_runtime(rt: &mut crate::runtime::RuntimeCore, now: crate::time::Instant) {
+    rt.wall_start = Some(now);
+    rt.set_os_drag(false);
+    rt.frame.set_record_events(false);
+}
+
 pub(super) fn configure_runtime_policies(rt: &mut crate::runtime::RuntimeCore) {
     rt.set_touch_hold_policy(web_math::web_touch_hold_policy(supports_live_touch_context_menu()));
     rt.set_autoscroll_enabled(web_math::web_autoscroll_enabled_from_hint(&navigator_platform_hint()));

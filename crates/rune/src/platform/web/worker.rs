@@ -145,8 +145,8 @@ fn install(mut pending: PendingApp, fonts: Vec<Vec<u8>>) -> Result<(), JsValue> 
         .start(fonts, viewport.logical(), env, waker.clone(), waker)
         .app;
     let now = Instant::now();
-    app.begin_web_session(now);
     let rt = app.rt_mut();
+    super::input::configure_web_runtime(rt, now);
     crate::render::cpu_boot::attach_text(&mut rt.text.atlas);
     super::draw::sync_rt_cpu(rt, None);
     super::input::configure_runtime_policies(rt);

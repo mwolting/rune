@@ -308,7 +308,6 @@ fn driver<R>(
 /// `crates/rune`'s `web_math`, `clipboard`, and `rune_runtime_a11y` web extension helpers
 /// without violating the orphan rule (`E0116`).
 pub(super) trait WebAppExt {
-    fn begin_web_session(&mut self, now: Instant);
     fn frame(&mut self, dt: f64) -> bool;
     fn covered_wake(&mut self) -> bool;
     fn poll_hidden(&mut self) -> bool;
@@ -403,13 +402,6 @@ pub(super) trait WebAppExt {
 }
 
 impl WebAppExt for dyn WebApp + '_ {
-    fn begin_web_session(&mut self, now: Instant) {
-        let rt = self.rt_mut();
-        rt.wall_start = Some(now);
-        rt.set_os_drag(false);
-        rt.frame.set_record_events(false);
-    }
-
     fn frame(&mut self, dt: f64) -> bool {
         driver(self, |rt, app| rt.frame(app, dt))
     }

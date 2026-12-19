@@ -310,7 +310,7 @@ impl Browser {
             }
         }
         let now = Instant::now();
-        app.begin_web_session(now);
+        input::configure_web_runtime(app.rt_mut(), now);
         app.rt_mut().set_pointer_lock_policy(crate::runtime::LockPolicy::Async);
         app.rt_mut().host.open_urls_natively = true;
         let mut clipboard = crate::clipboard::Client::default();
