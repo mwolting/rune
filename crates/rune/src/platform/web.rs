@@ -49,6 +49,7 @@ mod surface;
 pub mod wasm_worker;
 mod web_images;
 mod windows;
+mod worker;
 pub(crate) use rune_text::segmenter;
 pub(crate) use memory::{sample_island_memory, sample_primary_memory};
 pub(crate) use windows::notify_opened;
@@ -260,6 +261,9 @@ fn run_erased(app: crate::platform::target_hooks::ErasedWebApp) -> Result<(), St
     ensure_target_host_hooks();
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     crate::time::install_browser_clock();
+    if worker::active() {
+        return worker::start(PendingApp::from_erased(app, None, None)?);
+    }
     match canvas::prepare_or_attach_inline(app)? {
         None => Ok(()),
         Some((app, primary_key, primary_canvas)) => {

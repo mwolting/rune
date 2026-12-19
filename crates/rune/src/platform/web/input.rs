@@ -1,4 +1,3 @@
-use crate::platform::web::app::WebAppExt as _;
 #[allow(unused_imports)]
 use crate::runtime::web_ext::*;
 use super::*;
@@ -109,9 +108,35 @@ extern "C" {
     pub(super) fn exit_pointer_lock(handle: &JsValue);
 }
 
-pub(super) fn configure_runtime_policies(rt: &mut crate::runtime::RuntimeCore) {
+pub(super) fn configure_runtime_defaults(rt: &mut crate::runtime::RuntimeCore, now: crate::time::Instant) {
+    rt.wall_start = Some(now);
+    rt.set_os_drag(false);
+    rt.frame.set_record_events(false);
+}
+
+pub(super) fn configure_input_policies(rt: &mut crate::runtime::RuntimeCore) {
     rt.set_touch_hold_policy(web_math::web_touch_hold_policy(supports_live_touch_context_menu()));
     rt.set_autoscroll_enabled(web_math::web_autoscroll_enabled_from_hint(&navigator_platform_hint()));
+}
+
+pub(super) fn reset_on_blur(
+    rt: &mut crate::runtime::RuntimeCore,
+    mods: &mut ModifiersState,
+    control_click: &mut bool,
+) {
+    *mods = ModifiersState::empty();
+    rt.set_key_modifier_state(crate::KeyModifierState::default());
+    *control_click = false;
+}
+
+pub(super) fn page_wheel_input(
+    rt: &crate::runtime::RuntimeCore,
+    dx_pages: f32,
+    dy_pages: f32,
+    mods: crate::Mods,
+    is_mac: bool,
+) -> crate::input::host_events::WheelInput {
+    crate::input::host_events::wheel_page_input(rt, dx_pages, dy_pages, mods, !is_mac && mods.shift && !mods.ctrl)
 }
 
 /// How the canvas sits in the page.

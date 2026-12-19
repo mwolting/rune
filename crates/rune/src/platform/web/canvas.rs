@@ -144,6 +144,11 @@ pub(super) fn validate_shared_targets(
     check_active_host: bool,
 ) -> Result<(), String> {
     for raw in raw_targets {
+        if super::worker::active() {
+            if seen_keys.contains(raw) { return Err(already_mounted(raw)); }
+            seen_keys.push(raw.clone());
+            continue;
+        }
         let (display_id, key_opt, resolved) = if web_island::is_direct_canvas(raw) {
             let display = web_island::display_canvas_id(raw);
             let Some(canvas) = web_island::peek_direct_canvas(raw) else {
@@ -262,6 +267,15 @@ pub(super) fn validate_pending_tree(
     seen_canvases: &mut Vec<web_sys::HtmlCanvasElement>,
     check_active_host: bool,
 ) -> Result<(), String> {
+    if super::worker::active() {
+        if seen_keys.contains(&pending.registry_key) { return Err(already_mounted(&pending.canvas_id)); }
+        seen_keys.push(pending.registry_key.clone());
+        validate_shared_targets(&pending.shared_targets, seen_keys, seen_canvases, false)?;
+        for extra in &mut pending.extra_windows {
+            validate_pending_tree(extra, seen_keys, seen_canvases, false)?;
+        }
+        return Ok(());
+    }
     let resolved = match pending.canvas.as_ref() {
         Some(c) => {
             if let Err(err) = validate_direct(c) {

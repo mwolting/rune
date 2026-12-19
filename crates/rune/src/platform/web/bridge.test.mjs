@@ -16927,3 +16927,66 @@ test('IME preedit tracks caret and selection moves inside uncommitted text and c
         if (!h.disposed) bridge.destroy(h);
     }
 });
+
+test('worker accessibility applies complete patches, preserves nodes and dispatches live actions', async () => {
+    const { mount, validRequest, validResponse } = await import('./worker/accessibility.mjs');
+    const { doc, body } = installDom();
+    const root = doc.createElement('div');
+    root.ownerDocument = doc;
+    body.append(root);
+    const sent = [];
+    const mirror = mount(root, event => sent.push(event));
+    const a11y = root.firstElementChild;
+    const button = { k: 'button', p: 'save', t: 'Save', r: [0, 0, 80, 20] };
+    const custom = { ...button, ca: 'more', t: 'More' };
+    assert.ok(validResponse({kind: 'key', key: 'Enter', code: 'Enter', shift: false,
+        ctrl: false, alt: false, meta: false, repeat: false}));
+    assert.ok(validResponse({kind: 'secure', key: 'password', text: 'a'}));
+    assert.ok(validResponse({kind: 'field_blur', key: 'password'}));
+    assert.equal(validResponse({kind: 'secure', key: '', text: 'a'}), false);
+    const buttonKey = 'button:save';
+    const customKey = 'button:save\x1fmore';
+    const sendPatch = patch => mirror.receive({ text: JSON.stringify(patch), last: true });
+    const click = node => node.dispatchEvent({ type: 'click', preventDefault() {} });
+
+    const text = { k: 'text', p: 'help', r: [0, 20, 80, 20], u: [{ t: 'Help', p: 'help', i: 0 }] };
+    const first = JSON.stringify({
+        p: 1, u: [button, custom, text], o: { '': [buttonKey, customKey, 'p:help'] },
+    });
+    mirror.receive({ text: first.slice(0, 25), last: false });
+    assert.equal(a11y.children.length, 0);
+    assert.deepEqual(sent.splice(0), [{ kind: 'ack' }]);
+    mirror.receive({ text: first.slice(25), last: true });
+    const [save, more, help] = a11y.children;
+    assert.equal(save.tabIndex, 0);
+    assert.equal(more.tabIndex, 0);
+    click(save);
+    click(more);
+    click(help.firstElementChild);
+    assert.deepEqual(sent.splice(0), [
+        { kind: 'ack' },
+        { kind: 'a11y_press', path: 'save' },
+        { kind: 'a11y_custom', path: 'save', id: 'more' },
+        { kind: 'a11y_link', path: 'help', link: 0 },
+    ]);
+
+    sendPatch({ p: 1, u: [{ ...button, t: 'Saved' }], m: [buttonKey] });
+    assert.equal(a11y.firstElementChild, save);
+    assert.equal(save.textContent, 'Saved');
+    assert.equal(save.getAttribute('aria-hidden'), 'true');
+    click(save);
+    assert.deepEqual(sent.splice(0), [{ kind: 'ack' }]);
+
+    sendPatch({ p: 1, d: [buttonKey], m: [] });
+    assert.equal(a11y.firstElementChild, more);
+    assert.throws(() => sendPatch({ p: 1, u: [{ ...button, k: 'group', g: 'script' }] }),
+        /Invalid Rune worker accessibility patch/);
+    mirror.dispose();
+    click(more);
+    sendPatch({ p: 1 });
+    assert.equal(root.children.length, 0);
+    assert.deepEqual(sent, [{ kind: 'ack' }]);
+    assert.equal(validRequest({ text: 'x'.repeat(32_769), last: true }), false);
+    assert.equal(validResponse({ kind: 'a11y_link', path: 'save', link: -1 }), false);
+    assert.equal(validResponse({ kind: 'a11y_value', path: 'save', text: '' }), true);
+});

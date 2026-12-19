@@ -55,13 +55,21 @@ pub(super) fn is_web_gesture_active(handle: &JsValue) -> bool {
     is_web_gesture_active_js(handle)
 }
 
+pub(super) fn with_pointer_telemetry<T>(
+    app: &mut dyn WebApp,
+    telemetry: Option<PointerTelemetry>,
+    dispatch: impl FnOnce(&mut dyn WebApp) -> T,
+) -> T {
+    let prev = app.rt_mut().replace_pointer_telemetry(telemetry);
+    let result = dispatch(app);
+    app.rt_mut().replace_pointer_telemetry(prev);
+    result
+}
+
 /// Observes a physical cursor move (`mouse` or `pen`) with its captured W3C telemetry scoped.
 pub(super) fn observe_cursor(app: &mut dyn WebApp, handle: &JsValue, x: f64, y: f64) -> bool {
     let tel = take_cursor(handle, true, app.rt().zoom());
-    let prev = app.rt_mut().replace_pointer_telemetry(tel);
-    let changed = app.observe_physical_pointer(x, y);
-    let _ = app.rt_mut().replace_pointer_telemetry(prev);
-    changed
+    with_pointer_telemetry(app, tel, |app| app.observe_physical_pointer(x, y))
 }
 
 /// Dispatches a mouse/pen button event with its captured W3C telemetry scoped.
@@ -72,8 +80,5 @@ pub(super) fn mouse_button(
     control_click: &mut bool,
 ) -> crate::input::host_events::ButtonAction {
     let tel = take_cursor(handle, false, app.rt().zoom());
-    let prev = app.rt_mut().replace_pointer_telemetry(tel);
-    let action = app.mouse_button(input, control_click);
-    let _ = app.rt_mut().replace_pointer_telemetry(prev);
-    action
+    with_pointer_telemetry(app, tel, |app| app.mouse_button(input, control_click))
 }

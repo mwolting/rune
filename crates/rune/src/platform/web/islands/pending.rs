@@ -19,7 +19,7 @@ pub(crate) struct PendingIsland {
     pub(in crate::platform::web) canvas_id: String,
     pub(in crate::platform::web) registry_key: String,
     pub(in crate::platform::web) canvas: Option<web_sys::HtmlCanvasElement>,
-    pub(super) window_key: String,
+    pub(in crate::platform::web) window_key: String,
     pub(super) title: Cow<'static, str>,
     pub(super) size: (f32, f32),
     pub(super) fit_height: bool,
@@ -28,27 +28,27 @@ pub(crate) struct PendingIsland {
     pub(super) prewarm_effects: crate::PrewarmEffects,
     pub(super) click_through_empty: bool,
     pub(super) preserve_host_focus: bool,
-    pub(super) keep_awake: bool,
-    pub(super) inhibit_shortcuts: bool,
-    pub(super) confirm_leave: bool,
+    pub(in crate::platform::web) keep_awake: bool,
+    pub(in crate::platform::web) inhibit_shortcuts: bool,
+    pub(in crate::platform::web) confirm_leave: bool,
     pub(super) ambient_period: Option<std::time::Duration>,
     pub(super) unfocused_period: Option<std::time::Duration>,
     pub(super) rest_after: std::time::Duration,
     pub(super) web_idle_surface_reconfigure: Option<std::time::Duration>,
     pub(super) whole_frames: bool,
-    pub(super) cpu_first: crate::CpuFirst,
+    pub(in crate::platform::web) cpu_first: crate::CpuFirst,
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
     pub(super) gpu: Option<crate::render::Gpu>,
-    pub(super) font_urls: Vec<String>,
-    pub(super) late_font_urls: Vec<String>,
-    pub(super) on_demand_fonts: Vec<crate::text::LazyFont>,
-    pub(super) on_ready: Option<OnWindow>,
+    pub(in crate::platform::web) font_urls: Vec<String>,
+    pub(in crate::platform::web) late_font_urls: Vec<String>,
+    pub(in crate::platform::web) on_demand_fonts: Vec<crate::text::LazyFont>,
+    pub(in crate::platform::web) on_ready: Option<OnWindow>,
     /// `App::on_frame_encoded` (independent `App` island) or `WebIsland::on_frame_encoded`
     /// (shared-state sibling island).
-    pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
-    pub(super) on_gpu_fallback: Option<crate::app::OnGpuFallback>,
-    pub(super) shared: Arc<SharedCore>,
-    pub(super) independent_shared: bool,
+    pub(in crate::platform::web) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
+    pub(in crate::platform::web) on_gpu_fallback: Option<crate::app::OnGpuFallback>,
+    pub(in crate::platform::web) shared: Arc<SharedCore>,
+    pub(in crate::platform::web) independent_shared: bool,
     pub(super) independent_quit_unmounts: bool,
     pub(in crate::platform::web) control: Arc<IslandControl>,
     pub(super) compositor_features: rune_gpu::Features,
@@ -56,7 +56,7 @@ pub(crate) struct PendingIsland {
     pub(in crate::platform::web) extra_windows: Vec<PendingIsland>,
     #[cfg(debug_assertions)]
     pub(super) dev_state_key: Option<String>,
-    start: StartFn,
+    pub(in crate::platform::web) start: StartFn,
 }
 
 
@@ -290,7 +290,11 @@ pub fn mount_island<S: 'static>(
 ) -> Result<(crate::AppHandle<S>, IslandHandle), String> {
     let canvas_id = canvas_id.into();
     IslandRegistry::validate_canvas_id(&canvas_id)?;
-    let canvas = super::super::canvas::resolve_by_id(&canvas_id)?;
+    let canvas = if super::super::worker::active() {
+        None
+    } else {
+        Some(super::super::canvas::resolve_by_id(&canvas_id)?)
+    };
     let registry_key = canvas_id.clone();
     if let Some(prev) = app.canvas_id.take() {
         crate::app::web_island::release_direct_canvas(&prev);
@@ -314,13 +318,13 @@ pub fn mount_canvas<S: 'static>(
     if let Some(prev) = app.canvas_id.take() {
         crate::app::web_island::release_direct_canvas(&prev);
     }
-    mount_resolved(canvas_id, registry_key, canvas, app)
+    mount_resolved(canvas_id, registry_key, Some(canvas), app)
 }
 
 fn mount_resolved<S: 'static>(
     canvas_id: String,
     registry_key: String,
-    canvas: web_sys::HtmlCanvasElement,
+    canvas: Option<web_sys::HtmlCanvasElement>,
     mut app: App<S>,
 ) -> Result<(crate::AppHandle<S>, IslandHandle), String> {
     super::super::panic_hook::install();
@@ -337,7 +341,7 @@ fn mount_resolved<S: 'static>(
     let mut erased = ErasedWebApp::from_app(app);
     let shared_targets = erased.pending_shared_island_targets();
     let mut sk = vec![registry_key.clone()];
-    let mut sc = vec![canvas.clone()];
+    let mut sc = canvas.iter().cloned().collect();
     if let Err(err) =
         super::super::canvas::validate_shared_targets(&shared_targets, &mut sk, &mut sc, true)
     {
@@ -353,7 +357,12 @@ fn mount_resolved<S: 'static>(
         island_handle.inner.clone(),
         true,
     )?;
-    pending.canvas = Some(canvas);
+    if canvas.is_none() {
+        app_handle.shared.bind_web_island(&island_handle);
+        super::super::worker::mount_island(pending);
+        return Ok((app_handle, island_handle));
+    }
+    pending.canvas = canvas;
     super::super::canvas::validate_pending_tree(&mut pending, &mut Vec::new(), &mut Vec::new(), true)?;
     app_handle.shared.bind_web_island(&island_handle);
     match page::try_attach_island(pending) {

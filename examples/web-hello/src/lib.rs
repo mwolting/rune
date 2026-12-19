@@ -82,8 +82,8 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen(inline_js = "
 export function recordFrameDrawn(messages, elements) {
-    const prev = window.__runeFramesDrawn;
-    window.__runeFramesDrawn = {
+    const prev = globalThis.__runeFramesDrawn;
+    globalThis.__runeFramesDrawn = {
         count: (prev ? prev.count : 0) + 1,
         messages,
         elements,

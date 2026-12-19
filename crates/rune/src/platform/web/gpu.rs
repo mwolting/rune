@@ -7,6 +7,7 @@ pub(super) use super::draw::{CpuFallbackOutcome, Draw};
 pub(super) use super::readback::{
     DoneBarrier, FINISH_LIMIT, Readback, drift_wanted, when_done, when_done_or_timeout,
 };
+pub(super) mod frame;
 mod restore;
 pub(super) use restore::{
     acquire_texture, adopt_canvas_gpu, configure_surface, drain_configure_retry,
@@ -14,7 +15,7 @@ pub(super) use restore::{
     reblend, surface_health, sync_under_alpha, unconfigure_surface,
 };
 
-use super::{Wake, app::{CompositorFrame, WebApp}, health, readback::{PageOnly, poll_until_done}};
+use super::{Wake, app::WebApp, health, readback::{PageOnly, poll_until_done}};
 
 /// An acquired web GPU device and canvas surface, plus an optional prebuilt renderer (a Pass-2
 /// async-warmed WebGPU renderer from `pipelines::warm` or a verified deferred-link WebGL2 one).
@@ -99,6 +100,55 @@ impl Loss {
     }
 }
 
+/// Device handles before a canvas is probed or a surface is created.
+pub(super) struct WebGpuDevice {
+    pub(super) instance: rune_gpu::Instance,
+    pub(super) adapter: rune_gpu::Adapter,
+    pub(super) device: rune_gpu::Device,
+    pub(super) queue: rune_gpu::Queue,
+}
+
+pub(super) async fn request_webgpu_device(
+    features: rune_gpu::Features,
+    reject_software: bool,
+    label: &'static str,
+    error_context: &'static str,
+) -> Result<WebGpuDevice, String> {
+    health::ensure_web_host_services();
+    let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = rune_gpu::Backends::BROWSER_WEBGPU;
+    let instance = rune_gpu::Instance::new(descriptor);
+    let adapter = instance
+        .request_adapter(&super::web_math::adapter_options(None))
+        .await
+        .map_err(|e| e.to_string())?;
+    super::web_math::gpu_recovery::check_adapter(&adapter.get_info(), reject_software)?;
+    let (required_features, experimental_features) = crate::gpu::experimental::resolve(
+        adapter.features(),
+        features
+            | rune_gpu::Features::TEXTURE_COMPRESSION_BC
+            | rune_gpu::Features::TEXTURE_COMPRESSION_ASTC,
+    );
+    let required_limits = Gpu::webgpu_required_limits_for(&adapter.limits(), required_features);
+    let (device, queue) = adapter
+        .request_device(&rune_gpu::DeviceDescriptor {
+            label: Some(label),
+            required_features,
+            required_limits,
+            experimental_features,
+            memory_hints: Default::default(),
+            trace: Default::default(),
+        })
+        .await
+        .map_err(|e| format!("{error_context}: {e}"))?;
+    if reject_software && health::is_software_device(&device) {
+        let summary = health::summary(&device);
+        device.destroy();
+        return Err(format!("software/fallback WebGPU adapter rejected ({summary})"));
+    }
+    Ok(WebGpuDevice { instance, adapter, device, queue })
+}
+
 /// Probes WebGPU for an adapter and device before touching `canvas`.
 ///
 /// Calling `canvas.getContext("webgpu")` permanently locks the canvas to WebGPU even if
@@ -111,24 +161,8 @@ pub(super) async fn try_webgpu(
     reject_software: bool,
     target: super::surface::ProbeTarget,
 ) -> Result<(Gpu, rune_gpu::Surface<'static>), String> {
-    let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
-    descriptor.backends = rune_gpu::Backends::BROWSER_WEBGPU;
-    let instance = rune_gpu::Instance::new(descriptor);
-    let adapter = instance.request_adapter(&super::web_math::adapter_options(None))
-        .await.map_err(|e| e.to_string())?;
-    super::web_math::gpu_recovery::check_adapter(&adapter.get_info(), reject_software)?;
-    let (required_features, experimental_features) = crate::gpu::experimental::resolve(adapter.features(), features | rune_gpu::Features::TEXTURE_COMPRESSION_BC | rune_gpu::Features::TEXTURE_COMPRESSION_ASTC);
-    let required_limits = Gpu::webgpu_required_limits_for(&adapter.limits(), required_features);
-    let (device, queue) = adapter.request_device(&rune_gpu::DeviceDescriptor {
-        label: Some("rune web"), required_features,
-        required_limits, experimental_features,
-        memory_hints: Default::default(), trace: Default::default(),
-    }).await.map_err(|e| format!("GPU device: {e}"))?;
-    if reject_software && health::is_software_device(&device) {
-        let summary = health::summary(&device);
-        device.destroy();
-        return Err(format!("software/fallback WebGPU adapter rejected ({summary})"));
-    }
+    let WebGpuDevice { instance, adapter, device, queue } =
+        request_webgpu_device(features, reject_software, "rune web", "GPU device").await?;
     let max_dim = device.limits().max_texture_dimension_2d.max(1);
     let probe_size = target.resolve_size(canvas, max_dim);
     let profile = match health::probe_webgpu_canvas(
@@ -410,18 +444,9 @@ pub(super) fn prepare_gpu_frame(
 ) -> PreparedGpu {
     let size = (side.config.width, side.config.height);
     let images_changed = rt.images.pages.iter().any(|p| p.dirty.is_some());
-    side.renderer.upload_images(&side.gpu.device, &side.gpu.queue, &mut rt.images);
-    #[cfg(feature = "native-surface")]
-    crate::render::runtime_hooks::prepare_gpu_surfaces(
-        &mut side.renderer,
-        &side.gpu.device,
-        &side.gpu.queue,
-        rt,
-        size,
-    );
+    frame::prepare_resources(&mut side.renderer, &side.gpu, rt, size);
     crate::frame::host_step::sync_effect_slices(&mut side.renderer, rt);
-    side.renderer.set_frame_wake(rt.live_wake());
-    crate::frame::host_step::watch_element_shaders(&mut side.renderer, &side.gpu, rt);
+    frame::watch_shaders(&mut side.renderer, &side.gpu, rt);
     // Register the pending instance slice and upload prefix proof BEFORE `arm_loop` so
     // `Uploads::patched_loop_stream_matches` validates the stream generation (matching native
     // `window/host/render.rs`).
@@ -545,28 +570,20 @@ pub(super) fn encode_gpu_frame(
     dt: f64,
     update_ms: f64,
 ) -> bool {
-    let target = prepared.frame.texture.create_view(&rune_gpu::TextureViewDescriptor {
-        format: (side.renderer.format() != side.config.format).then_some(side.renderer.format()),
-        ..Default::default()
-    });
-    let comp_animating = if app.has_compositor() && !prepared.armed_loop && !prepared.pose_only {
-        app.render_compositor(CompositorFrame {
-            device: &side.gpu.device,
-            queue: &side.gpu.queue,
-            encoder: &mut prepared.encoder,
-            target: &target,
-            format: side.renderer.format(),
+    let target = frame::target_view(&prepared.frame, side.config.format, side.renderer.format());
+    let comp_animating = frame::encode(
+        &mut side.renderer,
+        &side.gpu,
+        app,
+        &mut prepared.encoder,
+        &target,
+        frame::Params {
             size: prepared.size,
             dt,
             update_ms,
-            ui: &mut side.renderer,
-        })
-    } else {
-        let rt = app.rt_mut();
-        let clear = rt.clear_color_for([prepared.size.0 as f32, prepared.size.1 as f32]);
-        crate::frame::host_step::draw_ui(&mut side.renderer, &side.gpu, &mut prepared.encoder, &target, rt, prepared.size, clear);
-        false
-    };
+            allow_compositor: !prepared.armed_loop && !prepared.pose_only,
+        },
+    );
     in_canvas.draw_gpu_over(side, &mut prepared.encoder, &target, prepared.size, &side.proxy);
     // A copy of the frame for counting how many of its pixels the CPU's differ in (drift).
     if prepared.readback && side.config.usage.contains(rune_gpu::TextureUsages::COPY_SRC) {
@@ -655,23 +672,17 @@ pub(super) fn submit_gpu_frame(
 ) -> SubmittedGpu {
     let PreparedGpu {
         frame,
-        mut encoder,
+        encoder,
         pose_only,
         encoded_present_frame_id,
         copy,
         capture,
         ..
     } = prepared;
-    if side.gpu.is_lost() {
-        if let Some((batch, _)) = capture {
-            for item in batch.items { frame_capture.send(item.id, Err(crate::CaptureError::DeviceLost)); }
-        }
-        drop((encoder, frame));
-        return SubmittedGpu { present_ok: false, pose_only, encoded_present_frame_id, copy: None };
-    }
-    in_canvas.before_submit(encoder.encoder_mut());
-    side.renderer.core.submit_tracked(&side.gpu.queue, encoder);
-    if side.gpu.is_lost() {
+    let submitted = frame::submit(&side.renderer, &side.gpu, encoder, |encoder| {
+        in_canvas.before_submit(encoder);
+    });
+    if !submitted || side.gpu.is_lost() {
         if let Some((batch, _)) = capture {
             for item in batch.items { frame_capture.send(item.id, Err(crate::CaptureError::DeviceLost)); }
         }

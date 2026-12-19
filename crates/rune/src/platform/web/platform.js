@@ -588,6 +588,10 @@ export async function pngBytes(blob, max) {
     return undefined;
 }
 
+function workerPage() {
+    return typeof document === 'undefined' ? globalThis.__runeWorker : undefined;
+}
+
 // Opens `url` in a new tab with no opener or referrer. False when no click or key press was
 // active, which browsers block: with `noopener` the browser returns null whether or not the
 // tab opened, so the page's user activation, read before `window.open` spends it, is all there
@@ -595,6 +599,8 @@ export async function pngBytes(blob, max) {
 export function openLink(url) {
     const parsed = new URL(url);
     if (!['https:', 'http:', 'mailto:'].includes(parsed.protocol)) throw new Error('Unsupported link scheme.');
+    const page = workerPage();
+    if (page) return page.send('browser', {kind: 'open', href: parsed.href});
     const activation = navigator.userActivation;
     const active = !activation || activation.isActive;
     window.open(parsed.href, '_blank', 'noopener,noreferrer');
@@ -603,12 +609,16 @@ export function openLink(url) {
 
 // `url` resolved against the page, and whether it stays on the page's origin.
 export function resolveLink(url) {
-    const parsed = new URL(url, document.baseURI);
+    const parsed = new URL(url, workerPage()?.base ?? document.baseURI);
     if (!['https:', 'http:', 'mailto:'].includes(parsed.protocol)) throw new Error('Unsupported link scheme.');
     return [parsed.href, parsed.origin === location.origin];
 }
 
 export function assignLink(href) {
+    if (workerPage()) {
+        if (!workerPage().send('browser', {kind: 'assign', href})) throw new Error('Cannot send navigation request');
+        return;
+    }
     location.assign(href);
 }
 
@@ -624,7 +634,7 @@ function syncLocationWatchers(href) {
 // Current page URL (`window.location.href`), or '' when unavailable.
 export function currentUrl() {
     try {
-        const href = globalThis.window?.location?.href ?? globalThis.location?.href;
+        const href = workerPage()?.href ?? globalThis.window?.location?.href ?? globalThis.location?.href;
         return typeof href === 'string' ? href : '';
     } catch {
         return '';
@@ -647,6 +657,12 @@ function resolveSameOriginHistoryUrl(url) {
 
 function updateHistory(url, replace) {
     const href = resolveSameOriginHistoryUrl(url);
+    const page = workerPage();
+    if (page) {
+        if (!page.send('browser', {kind: replace ? 'replace' : 'push', href})) throw new Error('Cannot send history request');
+        page.href = href;
+        return href;
+    }
     const hist = globalThis.window?.history ?? globalThis.history;
     const method = replace ? 'replaceState' : 'pushState';
     if (!hist || typeof hist[method] !== 'function') {
@@ -679,6 +695,7 @@ export function replaceUrl(url) {
 
 // Steps back one entry in browser history via `history.back()`.
 export function historyBack() {
+    if (workerPage()) { workerPage().send('browser', {kind: 'back'}); return; }
     const hist = globalThis.window?.history ?? globalThis.history;
     if (!hist || typeof hist.back !== 'function') return;
     try {
@@ -919,7 +936,7 @@ export async function fetchBytes(
         throw fetchAbortError(externalSignal.reason);
     }
 
-    const base = globalThis.document?.baseURI;
+    const base = globalThis.document?.baseURI ?? workerPage()?.base;
     const target = base ? new URL(url, base) : new URL(url);
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     let timedOut = false;

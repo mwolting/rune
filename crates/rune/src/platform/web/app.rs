@@ -84,7 +84,7 @@ pub(super) struct PendingApp {
     pub(super) overlay_defaults: super::web_math::in_canvas::WebOverlayDefaults,
     #[cfg(debug_assertions)]
     pub(super) dev_state_key: Option<String>,
-    start: StartFn,
+    pub(super) start: StartFn,
 }
 
 
@@ -317,7 +317,7 @@ pub(super) trait WebAppExt {
         input: super::web_math::raf_wake::WebAppWakeInput,
         poll_scope: impl FnOnce(&mut dyn FnMut() -> Option<bool>) -> Option<bool>,
     ) -> super::web_math::raf_wake::WebAppWakeOutcome;
-    fn clock_advance(&mut self, clock: &mut FrameClock, at: Instant, compositing: bool) -> (bool, f64);
+    fn clock_advance(&mut self, clock: &mut FrameClock, at: Instant) -> (bool, f64);
     fn content_height(&mut self) -> f32;
     fn copy_text(&mut self) -> Option<String>;
     fn cancel_frame_captures(&mut self, error: crate::CaptureError);
@@ -426,7 +426,8 @@ impl WebAppExt for dyn WebApp + '_ {
         driver(self, |rt, app| super::web_math::raf_wake::apply_web_app_wake_with(rt, app, input, poll_scope))
     }
 
-    fn clock_advance(&mut self, clock: &mut FrameClock, at: Instant, compositing: bool) -> (bool, f64) {
+    fn clock_advance(&mut self, clock: &mut FrameClock, at: Instant) -> (bool, f64) {
+        let compositing = self.compositor_animating();
         driver(self, |rt, app| clock.advance_core(rt, app, at, compositing))
     }
 

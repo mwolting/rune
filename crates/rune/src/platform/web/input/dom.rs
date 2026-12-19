@@ -5,7 +5,6 @@ use crate::platform::web::app::WebAppExt as _;
 use crate::runtime::web_ext::*;
 use std::sync::Arc;
 
-use rune_window::keyboard::ModifiersState;
 use rune_window::window::Window;
 
 use super::{hide_menu, sync_field_copy, sync_gesture, sync_key, sync_tab_exit, sync_visual_viewport, sync_wheel};
@@ -310,9 +309,7 @@ impl Running {
 
     fn finish_focus(&mut self, focus: web_math::platform_events::FocusChange, window: &Arc<Window>) {
         if !focus.focused {
-            self.input.mods = ModifiersState::empty();
-            self.app.rt_mut().set_key_modifier_state(crate::KeyModifierState::default());
-            self.input.control_click = false;
+            super::reset_on_blur(self.app.rt_mut(), &mut self.input.mods, &mut self.input.control_click);
             self.clear_touch_handles();
             if focus.changed {
                 self.cursor.apply(window, crate::el::Cursor::Default, false);
@@ -740,8 +737,7 @@ impl Running {
                 );
                 let dx_pages = event["dx"].as_f64().unwrap_or(0.0) as f32;
                 let dy_pages = event["dy"].as_f64().unwrap_or(0.0) as f32;
-                let shift = !self.input.is_mac && mods.shift && !mods.ctrl;
-                let input = crate::input::host_events::wheel_page_input(self.app.rt(), dx_pages, dy_pages, mods, shift);
+                let input = super::page_wheel_input(self.app.rt(), dx_pages, dy_pages, mods, self.input.is_mac);
                 let (redraw, wheel_used) = crate::input::host_events::web_wheel(self.app.rt_mut(), input, self.input.document, self.input.fit_height);
                 if let Some(used) = wheel_used { sync_wheel(&self.input.handle, used); }
                 if redraw { self.frame_touch.mark_wheel(); }

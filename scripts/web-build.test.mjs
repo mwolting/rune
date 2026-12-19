@@ -2223,6 +2223,14 @@ fi
         assert.ok(report.split.chunks[0].sizes.brotli > 0);
         assert.equal(report.split.totals.module_count, 3);
 
+        execFileSync('bash', [SCRIPT, 'demo', '--worker', '--split', '--out', ws.out], {
+            cwd: ws.dir, env: cleanEnv,
+        });
+        const launcher = readFileSync(join(ws.out, 'rune.js'), 'utf8');
+        for (const file of ['chunk-loader.js', 'split-manifest.json']) {
+            assert.ok(launcher.includes('./' + file + '?v=' + sha256_16(join(ws.out, file))));
+        }
+
         // 9. Switching back from --split to a standard build prunes split artifacts, keeps user files, and omits split report
         writeFileSync(join(ws.out, 'user-note.txt'), 'keep me');
         const nonSplitJsonOut = execFileSync(
@@ -4568,5 +4576,49 @@ set -euo pipefail
         );
     } finally {
         rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('--worker stages a versioned launcher, supports custom HTML and prunes the graph on opt-out', async () => {
+    const {dir, out, env} = makeStubWorkspace();
+    const build = (...args) => execFileSync('bash', [SCRIPT, 'demo', '--out', out, ...args], {cwd: dir, env});
+    try {
+        build('--worker');
+        const launcher = join(out, 'rune.js');
+        const index = join(out, 'index.html');
+        const html = readFileSync(index, 'utf8');
+        assert.ok(html.includes('./rune.js?v=' + sha256_16(launcher)));
+        assert.ok(html.includes('await launch().ready'));
+        assert.ok(!html.includes('./app.js'));
+        const source = readFileSync(launcher, 'utf8');
+        for (const file of ['app.js', 'app_bg.wasm']) {
+            assert.ok(source.includes('./' + file + '?v=' + sha256_16(join(out, file))));
+        }
+        const graph = source.match(/snippets\/rune-worker-[a-f0-9]{16}/)[0];
+        const manifest = JSON.parse(readFileSync(join(out, 'assets.json'), 'utf8'));
+        assert.ok(manifest.files.some(f => f.path === 'rune.js' && f.kind === 'loader'));
+        assert.ok(manifest.files.some(f => f.path === graph + '/bootstrap.mjs'));
+        writeFileSync(join(out, 'package.json'), '{"type":"module"}');
+        const {launch} = await import(pathToFileURL(launcher));
+        const container = {ownerDocument: {baseURI: 'https://example.org/nested/', defaultView: {HTMLElement: Object, clearTimeout}}};
+        assert.equal(await launch({backend: 'main', container}).ready, 'main');
+        assert.equal(await launch({container}).ready, 'fallback');
+        await assert.rejects(launch({backend: 'worker', container}).ready, /requires module Workers/);
+        writeFileSync(index, 'custom');
+        build('--worker', '--no-html');
+        assert.equal(readFileSync(index, 'utf8'), 'custom');
+        assert.equal(readFileSync(launcher, 'utf8'), source);
+        build();
+        assert.equal(existsSync(launcher), false);
+        assert.equal(existsSync(join(out, graph, 'bootstrap.mjs')), false);
+        assert.equal(readFileSync(index, 'utf8'), 'custom');
+        build('--worker', '--dual-gpu', '--no-html');
+        assert.ok(readFileSync(launcher, 'utf8').includes('./loader.js?v=' + sha256_16(join(out, 'loader.js'))));
+        build();
+        writeFileSync(launcher, 'custom launcher');
+        assert.throws(() => build('--worker'), /refusing to overwrite existing custom/);
+        assert.equal(readFileSync(launcher, 'utf8'), 'custom launcher');
+    } finally {
+        rmSync(dir, {recursive: true, force: true});
     }
 });

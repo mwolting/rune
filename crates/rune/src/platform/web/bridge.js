@@ -112,7 +112,7 @@ function clearPreeditState(h) {
     h.preeditSel = null;
 }
 
-function replacement(
+export function replacement(
     old, next, composition, caret, clampSel, allowEqual = false,
     selStart = caret, selEnd = caret, compRange = null,
 ) {
@@ -198,7 +198,7 @@ function replacement(
 // HTML <textarea> normalizes CRLF and lone CR to LF in its API value. Track the normalized mirror
 // and the raw UTF-16 offsets of each CRLF so diffs leave untouched line breaks intact and offsets
 // translate cleanly between DOM coordinates and Rune's text.
-function normalizeTextarea(raw) {
+export function normalizeTextarea(raw) {
     if (!raw.includes('\r')) return { dom: raw, crlfs: null };
     const crlfs = [];
     const dom = raw.replace(/\r\n?/g, (match, offset) => {
@@ -208,7 +208,7 @@ function normalizeTextarea(raw) {
     return { dom, crlfs: crlfs.length ? crlfs : null };
 }
 
-function rawToDom(offset, crlfs) {
+export function rawToDom(offset, crlfs) {
     if (!crlfs) return offset;
     let lo = 0, hi = crlfs.length;
     while (lo < hi) {
@@ -219,7 +219,7 @@ function rawToDom(offset, crlfs) {
     return offset - lo;
 }
 
-function domToRaw(offset, crlfs) {
+export function domToRaw(offset, crlfs) {
     if (!crlfs) return offset;
     let lo = 0, hi = crlfs.length;
     while (lo < hi) {
@@ -459,7 +459,7 @@ function isRasterImageType(type) {
     return t.startsWith('image/') && t !== 'image/svg+xml';
 }
 
-function findClipboardImageFile(items, files) {
+export function findClipboardImageFile(items, files) {
     const list = [...(items ?? [])];
     const pngItem = list.find(i => i.kind === 'file' && String(i.type ?? '').toLowerCase() === 'image/png');
     if (pngItem) return pngItem.getAsFile?.() ?? undefined;
@@ -472,7 +472,7 @@ function findClipboardImageFile(items, files) {
     return undefined;
 }
 
-function clipboardFiles(data) {
+export function clipboardFiles(data) {
     if (!data) return [];
     const direct = data.files ? [...data.files].filter(Boolean) : [];
     if (direct.length) return direct;
@@ -5087,7 +5087,7 @@ function ensureA11yNode(h, item, tag, key, opts = null) {
         el = document.createElement(tag);
         if (tag === 'button') {
             el.type = 'button';
-            el.tabIndex = (h.page && !item.ca) ? 0 : -1;
+            el.tabIndex = ((h.workerMirror || h.page) && !item.ca) ? 0 : -1;
             el.addEventListener('click', ev => {
                 ev.preventDefault();
                 if (isA11yMasked(h, el) || consumeForwardedClick(h, el)) return;
@@ -5151,7 +5151,7 @@ function ensureA11yNode(h, item, tag, key, opts = null) {
                 h.send({ kind: 'a11y_press', path: el._a11yPath });
             });
             el.addEventListener('blur', ev => {
-                if (h.disposed || h.syncing || h.key !== el._a11yPath) return;
+                if (h.disposed || h.syncing || (!h.workerMirror && h.key !== el._a11yPath)) return;
                 if (ev?.relatedTarget?.hasAttribute?.('data-rune-clipboard')) return;
                 if (ev?.relatedTarget?._autoTextbox || ev?.relatedTarget === h.canvas) return;
                 h.send({ kind: 'field_blur', key: el._a11yPath });
@@ -5234,10 +5234,10 @@ function ensureA11yNode(h, item, tag, key, opts = null) {
                 if (browser && shouldPreventKeydown(ev, true, used, h.copyText)) ev.preventDefault();
             });
         } else {
-            el.tabIndex = h.page ? 0 : -1;
+            el.tabIndex = h.page || h.workerMirror ? 0 : -1;
             el._textboxTabIndex = true;
             const focusField = () => {
-                if (el.getAttribute('aria-disabled') === 'true' || h.disposed || h.syncing) return;
+                if (el.getAttribute('aria-disabled') === 'true' || h.disposed || h.syncing || (h.workerMirror && isA11yMasked(h, el))) return;
                 h.send({ kind: 'a11y_press', path: el._a11yPath });
             };
             el._textboxClick = ev => {
@@ -5272,7 +5272,7 @@ function ensureA11yNode(h, item, tag, key, opts = null) {
 function applyA11yItem(h, el, item, tag, origin) {
     // Writing `cssText` invalidates the node's style and its layout: only do it when the
     // mirror's item actually moved or changed.
-    const css = itemStyle(h, item, origin);
+    const css = itemStyle(h, item, origin) + (h.workerMirror ? 'pointer-events:none;' : '');
     if (el._css !== css) { el._css = css; el.style.cssText = css; }
     const container = item.k === 'group' || item.k === 'scroll_x';
     const noContent = container || item.k === 'image' || item.k === 'progressbar' || !!el._autoTextbox;
@@ -5410,7 +5410,7 @@ function applyA11yItem(h, el, item, tag, origin) {
     if (tag === 'button') {
         el._disabledPressable = !!item.dp;
         if (item.ca) {
-            el.tabIndex = -1;
+            el.tabIndex = h.workerMirror ? 0 : -1;
             if (el.getAttribute('data-rune-a11y-action') !== item.ca) el.setAttribute('data-rune-a11y-action', item.ca);
         } else if (el.getAttribute('data-rune-a11y-action') !== null) {
             el.removeAttribute('data-rune-a11y-action');
@@ -5686,7 +5686,10 @@ function syncAutoTextboxHandoff(h) {
 
 export function syncA11y(h, json) {
     if (h.disposed) return;
-    const payload = JSON.parse(json);
+    applyA11yPayload(h, JSON.parse(json));
+}
+
+function applyA11yPayload(h, payload) {
     if (payload && !Array.isArray(payload) && payload.p === 1) {
         syncA11yPatch(h, payload);
         return;
@@ -5729,6 +5732,40 @@ export function syncA11y(h, json) {
     if (prevActivePath) focusMirrorNode(h, h.a11yByPath.get(prevActivePath));
     syncHoverLink(h);
     syncAutoTextboxHandoff(h);
+}
+
+// The page-side worker host shares the normal mirror's rendering and action handlers.
+export function mountWorkerA11y(root, send) {
+    const a11y = root.ownerDocument.createElement('div');
+    a11y.setAttribute('data-rune-a11y', '');
+    a11y.setAttribute('role', 'document');
+    a11y.setAttribute('translate', 'no');
+    a11y.setAttribute('class', 'notranslate');
+    a11y.style.cssText = 'position:absolute;inset:0;overflow:hidden;pointer-events:none;color:transparent;forced-color-adjust:none;';
+    const h = {
+        a11y, canvas: root, embedded: true, workerMirror: true, testIdAttr: 'data-testid',
+        a11yNodes: new Map(), a11yByPath: new Map(), a11yMasked: new Set(), scrollEls: new Map(),
+        send: action => { if (!h.disposed) send(action); },
+    };
+    // These controls handle their own keyboard activation and editing. Keep the
+    // worker's canvas input listeners from also processing those keystrokes.
+    const isolateKey = event => event.stopPropagation();
+    a11y.addEventListener('keydown', isolateKey);
+    a11y.addEventListener('keyup', isolateKey);
+    root.append(a11y);
+    return {
+        receive: payload => applyA11yPayload(h, payload),
+        dispose() {
+            h.disposed = true;
+            a11y.removeEventListener('keydown', isolateKey);
+            a11y.removeEventListener('keyup', isolateKey);
+            a11y.remove();
+            h.a11yNodes.clear();
+            h.a11yByPath.clear();
+            h.a11yMasked.clear();
+            h.scrollEls.clear();
+        },
+    };
 }
 
 // An app's focus (`Runtime::web_a11y_focus`), for a reader: the browser's own focus stays on the
@@ -7817,12 +7854,12 @@ export function activate(h) {
 // offered but Rust didn't claim (a paste Rust dropped), so no handle outlives both.
 const MAX_WEB_FILES = 32;
 // Maximum files offered in a single canvas `file_drop` to `El::on_drop_file_handles`.
-const MAX_DROP_FILES = 1024;
+export const MAX_DROP_FILES = 1024;
 // The largest dropped text file whose contents a drop pastes as text (1 MiB).
 const MAX_DROP_TEXT = 1048576;
 const webFiles = new Map();
 let nextWebFile = 1;
-function offerFiles(files) {
+export function offerFiles(files) {
     const out = [];
     for (const file of [...(files ?? [])].slice(0, MAX_WEB_FILES)) {
         const id = nextWebFile++;
@@ -7831,7 +7868,7 @@ function offerFiles(files) {
     }
     return out;
 }
-function settleFiles(offered) {
+export function settleFiles(offered) {
     for (const { id } of offered) if (webFiles.get(id)?.claimed === false) webFiles.delete(id);
 }
 
@@ -7973,7 +8010,7 @@ function formatFsaTypes(filters) {
     return out;
 }
 
-function offerPickedFiles(entries) {
+export function offerPickedFiles(entries) {
     const out = [];
     for (const entry of entries) {
         const id = nextPickedFile++;
@@ -7990,9 +8027,9 @@ function offerPickedFiles(entries) {
     return out;
 }
 
-function settlePickedFiles(offered) {
+export function settlePickedFiles(offered) {
     for (const { id } of offered) {
-        if (pickedFiles.get(id)?.claimed === false) pickedFiles.delete(id);
+        if (pickedFiles.get(id)?.claimed === false) releasePickedFile(id);
     }
 }
 
@@ -8013,7 +8050,8 @@ export function openFilePicker(h, id, kind, multiple, filtersJson, fileName, tit
             const types = formatFsaTypes(filters);
             if (types.length) opts.types = types;
             let cancelled = false;
-            h.cancelFilePicker = () => { cancelled = true; h.cancelFilePicker = null; };
+            const abort = () => { cancelled = true; h.cancelFilePicker = null; };
+            h.cancelFilePicker = abort;
             let promise;
             try {
                 promise = globalThis.showSaveFilePicker(opts);
@@ -8023,13 +8061,13 @@ export function openFilePicker(h, id, kind, multiple, filtersJson, fileName, tit
                 return;
             }
             Promise.resolve(promise).then((handle) => {
-                h.cancelFilePicker = null;
+                if (h.cancelFilePicker === abort) h.cancelFilePicker = null;
                 if (cancelled || h.disposed) return;
                 const name = handle?.name || suggestedName;
                 const offered = offerPickedFiles([{ kind: "save-fsa", handle, name }]);
                 h.send({ kind: "file_dialog", id, files: offered }, () => settlePickedFiles(offered));
             }, (err) => {
-                h.cancelFilePicker = null;
+                if (h.cancelFilePicker === abort) h.cancelFilePicker = null;
                 if (cancelled || h.disposed) return;
                 if (err?.name === "AbortError") {
                     h.send({ kind: "file_dialog", id, cancel: true });
@@ -8107,6 +8145,33 @@ export function openFilePicker(h, id, kind, multiple, filtersJson, fileName, tit
     }
 }
 
+// The worker owns cloned read-only File objects. Save handles stay on the
+// document thread, where both native writes and download fallbacks can run.
+const workerWrites = new Map();
+let nextWorkerWrite = 1;
+
+export function adoptWorkerFiles(files, owner = globalThis.__runeWorker) {
+    return offerPickedFiles(Array.from(files, entry => entry.file
+        ? { kind: "read", file: entry.file, name: entry.name, type: entry.type, size: entry.size }
+        : { kind: "worker-save", owner, remoteId: entry.id, name: entry.name, handle: entry.handle }));
+}
+
+export function cancelWorkerWrites(owner) {
+    for (const [id, pending] of workerWrites) {
+        if (pending.owner !== owner) continue;
+        workerWrites.delete(id);
+        pending.reject(new Error("File host closed"));
+    }
+}
+
+export function settleWorkerWrite(value) {
+    const pending = workerWrites.get(value.id);
+    if (!pending) return;
+    workerWrites.delete(value.id);
+    if (value.error === undefined) pending.resolve();
+    else pending.reject(new Error(value.error));
+}
+
 export function claimPickedFile(id) {
     const entry = pickedFiles.get(id);
     if (!entry || entry.claimed) return false;
@@ -8120,7 +8185,11 @@ export function pickedFile(id) {
 }
 
 export function releasePickedFile(id) {
+    const entry = pickedFiles.get(id);
     pickedFiles.delete(id);
+    if (entry?.kind === "worker-save") {
+        entry.owner.send("files", { kind: "release", id: entry.remoteId });
+    }
 }
 
 export async function readPickedFile(id) {
@@ -8129,7 +8198,7 @@ export async function readPickedFile(id) {
     if (entry.kind === "read" && entry.file) {
         return new Uint8Array(await entry.file.arrayBuffer());
     }
-    if (entry.kind === "save-fsa" && entry.handle) {
+    if (entry.handle) {
         const file = await entry.handle.getFile();
         return new Uint8Array(await file.arrayBuffer());
     }
@@ -8142,7 +8211,7 @@ export async function readPickedFileRange(id, start, end) {
     let file;
     if (entry.kind === "read" && entry.file) {
         file = entry.file;
-    } else if (entry.kind === "save-fsa" && entry.handle) {
+    } else if (entry.handle) {
         file = await entry.handle.getFile();
     } else {
         throw new Error("this browser file handle is write-only");
@@ -8163,6 +8232,21 @@ export async function readPickedFileRange(id, start, end) {
 export async function writePickedFile(id, bytes) {
     const entry = pickedFiles.get(id);
     if (!entry) throw new Error("browser file handle is no longer available");
+    if (entry.kind === "worker-save") {
+        if (workerWrites.size >= 16) throw new Error("Too many pending browser file writes");
+        const request = nextWorkerWrite++;
+        return new Promise((resolve, reject) => {
+            workerWrites.set(request, { resolve, reject, owner: entry.owner });
+            try {
+                if (!entry.owner.send("files", {
+                    kind: "write", id: entry.remoteId, request, bytes,
+                })) throw new Error("worker could not send the browser file write");
+            } catch (error) {
+                workerWrites.delete(request);
+                reject(error);
+            }
+        });
+    }
     if (entry.kind === "save-fsa" && entry.handle) {
         const writable = await entry.handle.createWritable();
         try {
