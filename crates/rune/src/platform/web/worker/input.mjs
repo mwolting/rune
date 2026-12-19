@@ -1,3 +1,4 @@
+import { normalizeTextarea, rawToDom, domToRaw, replacement } from '../bridge.js';
 import { validInput } from './protocol.mjs';
 
 const modifiers = event => ({
@@ -11,6 +12,39 @@ export function installInput(root, field, { listen, emit, onGesture, report }) {
     let ime = { phase: 'idle' };
     let textInput = false;
     let keydown;
+    let mirror;
+
+    function syncMirror(value) {
+        if (ime.phase === 'composing' && !value.reset) return;
+        if (value.reset) resetComposition();
+        field.inputMode = value.mode;
+        field.autocomplete = value.secure ? 'off' : value.autocomplete;
+        field.spellcheck = !value.secure;
+        field.style.webkitTextSecurity = value.secure ? 'disc' : '';
+        const {dom, crlfs} = normalizeTextarea(value.text);
+        mirror = {...value, dom, crlfs};
+        if (field.value !== dom) field.value = dom;
+        const a = rawToDom(value.anchor, crlfs);
+        const b = rawToDom(value.focus, crlfs);
+        field.setSelectionRange(Math.min(a, b), Math.max(a, b), a > b ? 'backward' : 'forward');
+    }
+
+    listen(field, 'select', () => {
+        if (!mirror || mirror.secure || ime.phase === 'composing' || field.value !== mirror.dom) return;
+        const start = domToRaw(field.selectionStart, mirror.crlfs);
+        const end = domToRaw(field.selectionEnd, mirror.crlfs);
+        const backward = field.selectionDirection === 'backward';
+        const anchor = backward ? end : start;
+        const focus = backward ? start : end;
+        if (anchor === mirror.anchor && focus === mirror.focus) return;
+        send({type: 'selection', revision: mirror.revision, anchor, focus});
+    });
+
+    function insertedText(event) {
+        if (event.data != null) return event.data;
+        if (!mirror) return field.value;
+        return replacement(mirror.dom, field.value, false, field.selectionStart, null).text;
+    }
 
     function send(event) {
         if (validInput(event)) emit(event);
@@ -34,6 +68,7 @@ export function installInput(root, field, { listen, emit, onGesture, report }) {
         if (ime.phase === 'composing') send({ type: 'compositionend', text: '' });
         ime = { phase: 'idle' };
         field.value = '';
+        mirror = undefined;
     }
 
     function setFocused(value) {
@@ -51,7 +86,7 @@ export function installInput(root, field, { listen, emit, onGesture, report }) {
         textInput = value;
         if (value) {
             field.hidden = false;
-            if (focused) focusTarget();
+            if (focused && !document.activeElement?.closest?.('[data-rune-a11y]')) focusTarget();
         } else {
             resetComposition();
             if (document.activeElement === field) root.focus({ preventScroll: true });
@@ -148,7 +183,7 @@ export function installInput(root, field, { listen, emit, onGesture, report }) {
     });
     listen(field, 'compositionend', event => {
         if (ime.phase !== 'composing') return;
-        const text = event.data ?? field.value;
+        const text = insertedText(event);
         ime = { phase: 'committed', text, time: event.timeStamp };
         field.value = '';
         send({ type: 'compositionend', text });
@@ -157,7 +192,7 @@ export function installInput(root, field, { listen, emit, onGesture, report }) {
         if (ime.phase === 'composing' || event.isComposing) return;
         const previous = ime;
         ime = { phase: 'idle' };
-        const text = event.data ?? field.value;
+        const text = insertedText(event);
         field.value = '';
         if (event.inputType === 'insertFromComposition' || event.inputType === 'insertCompositionText'
             || event.inputType === 'insertFromPaste' || event.inputType === 'insertFromPasteAsQuotation'
@@ -166,18 +201,12 @@ export function installInput(root, field, { listen, emit, onGesture, report }) {
         if (text) send({ type: 'input', text });
     });
 
-    listen(root, 'paste', event => {
-        if (!event.clipboardData) return;
-        event.preventDefault();
-        const text = event.clipboardData.getData('text/plain');
-        if (text) send({ type: 'paste', text });
-    });
-    for (const type of ['copy', 'cut']) {
-        listen(root, type, event => {
-            event.preventDefault();
-            send({ type });
-        });
-    }
-
-    return { setTextInput };
+    return {
+        setTextInput, syncMirror,
+        caret({x, y, w, h}) {
+            Object.assign(field.style, {
+                left: x + 'px', top: y + 'px', width: Math.max(1, w) + 'px', height: Math.max(1, h) + 'px',
+            });
+        },
+    };
 }

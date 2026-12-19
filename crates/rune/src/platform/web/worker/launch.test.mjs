@@ -78,3 +78,46 @@ for (const backend of ['main', 'auto']) {
         assert.deepEqual(state, ['extension', 'import', 'app.wasm', 'run']);
     });
 }
+
+for (const dual of [false, true]) {
+    test(`split startup binds main before explicit start (dual = ${dual})`, async () => {
+        const {initialize} = await import('./startup.mjs');
+        const calls = [];
+        const assets = {chunkLoader: 'chunks', manifest: 'manifest'};
+        const modules = {
+            'https://test/loader.js': {
+                selectGpuVariant: async () => ({variant: 'webgl'}),
+                variantPaths(variant, {baseUrl}) {
+                    assert.equal(variant, 'webgl');
+                    assert.equal(baseUrl, 'https://test/');
+                    return {...assets, js: 'app', wasm: 'wasm'};
+                },
+            },
+            chunks: {createSplitLoader({manifestUrl}) {
+                assert.equal(manifestUrl, 'manifest');
+                return {
+                    compileMain(url) { assert.equal(url, 'wasm'); return 'module'; },
+                    getManifest() { calls.push('manifest'); },
+                    bindMain(exports, {mainModule}) {
+                        assert.equal(exports, 'exports');
+                        assert.equal(mainModule, 'module');
+                        calls.push('bind');
+                    },
+                };
+            }},
+            app: {
+                default({module_or_path}) {
+                    assert.equal(module_or_path, 'module');
+                    calls.push('init');
+                    return 'exports';
+                },
+                run() { calls.push('start'); },
+            },
+        };
+        await initialize({
+            appUrl: dual ? 'unused' : 'app', wasmUrl: dual ? 'unused' : 'wasm',
+            loaders: dual ? {variants: 'https://test/loader.js'} : assets, startExport: 'run',
+        }, async url => modules[url], () => false);
+        assert.deepEqual(calls, ['manifest', 'init', 'bind', 'start']);
+    });
+}

@@ -3,11 +3,28 @@
 use super::*;
 use std::time::Duration;
 
+/// Clipboard API transport for the browser realm that owns the document.
+#[doc(hidden)]
+pub struct WebOps {
+    pub read: fn(bool, bool, u32) -> js_sys::Promise,
+    pub write: fn(&str, &str, &[u8]) -> js_sys::Promise,
+    pub write_image: fn(&js_sys::Function, &js_sys::Function, u32) -> js_sys::Promise,
+}
+
+impl Default for WebOps {
+    fn default() -> Self {
+        use rune_host::platform::target_hooks::*;
+        Self { read: web_read_clipboard, write: web_write_clipboard, write_image: web_write_clipboard_image }
+    }
+}
+
 impl Client {
+    #[doc(hidden)] pub fn set_web_ops(&mut self, ops: WebOps) { self.web_ops = ops; }
+
     #[doc(hidden)] pub fn read_for(&self, purpose: Purpose) {
         // Start the permission-sensitive operation before yielding the input handler.
         let forms = purpose.forms();
-        let promise = rune_host::platform::target_hooks::web_read_clipboard(forms != Forms::Text, forms == Forms::All, MAX_IMAGE_BYTES as u32);
+        let promise = (self.web_ops.read)(forms != Forms::Text, forms == Forms::All, MAX_IMAGE_BYTES as u32);
         let (sender, wake) = (self.sender.clone(), self.wake.clone());
         rune_core::web_promise::spawn_local(async move {
             let content = match rune_core::web_promise::JsFuture::from(promise).await {
@@ -162,7 +179,7 @@ impl Client {
                         true
                     }) as Box<dyn FnMut(String) -> bool>);
                     use wasm_bindgen::JsCast;
-                    let promise = rune_host::platform::target_hooks::web_write_clipboard_image(
+                    let promise = (self.web_ops.write_image)(
                         extract.as_ref().unchecked_ref(),
                         check_outcome.as_ref().unchecked_ref(),
                         MAX_IMAGE_BYTES as u32,
@@ -197,7 +214,7 @@ impl Client {
                     } else {
                         content.url().unwrap_or("")
                     };
-                    let promise = rune_host::platform::target_hooks::web_write_clipboard(text, content.html().unwrap_or(""), png);
+                    let promise = (self.web_ops.write)(text, content.html().unwrap_or(""), png);
                     rune_core::web_promise::spawn_local(async move {
                         match rune_core::web_promise::JsFuture::from(promise).await {
                             Ok(_) => if let Some(r) = copy_reply { r.send(Ok(())); },

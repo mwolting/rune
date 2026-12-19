@@ -11,10 +11,7 @@ use crate::platform::network::classify_web_status;
 /// Reads the browser's current `navigator.onLine` and optional `navigator.connection` properties
 /// via `js_sys::Reflect` and maps them into a canonical [`NetworkStatus`].
 pub(super) fn current_status() -> NetworkStatus {
-    let Some(window) = web_sys::window() else {
-        return NetworkStatus::UNKNOWN;
-    };
-    let Ok(nav) = js_sys::Reflect::get(&window, &"navigator".into()) else {
+    let Ok(nav) = js_sys::Reflect::get(&js_sys::global(), &"navigator".into()) else {
         return NetworkStatus::UNKNOWN;
     };
     if nav.is_undefined() || nav.is_null() {

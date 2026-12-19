@@ -10,8 +10,9 @@ scripts/web-build.sh web-hello --worker --out target/web
 Serve the output directory over HTTPS or localhost. The generated page calls
 `launch()` with the default `auto` backend. No custom HTML, JavaScript, atomics,
 shared memory or cross-origin isolation is required. Existing builds without
-`--worker` keep their document entry point. The worker build currently requires
-a single wasm-bindgen module and excludes `--split` and `--dual-gpu`.
+`--worker` keep their document entry point. The launcher also supports `--split` and existing
+`--dual-gpu` builds. In split builds the selected realm binds the main exports
+before invoking the explicit start function.
 
 ## Bring your own page
 
@@ -106,7 +107,12 @@ events when it needs new surfaces. Each physical dimension is between 1 and
 | `cpu` | `null` | Show the CPU canvas after switching back from GPU. |
 | `cursor` | CSS cursor string | Set the host cursor. |
 | `textInput` | Boolean | Enable or disable the textarea. The host moves focus to it only while the host already owns focus. |
-| `clipboard` | Plain-text string | Request a document clipboard write. Browser permissions and activation still apply. |
+| `mirror`, `caret` | Bounded edit context or caret rectangle | Keep the browser selection and IME candidate position in sync. Secure field values stay in Rune. |
+| `accessibility` | Chunk of a keyed patch | Update changed nodes in the document accessibility tree. |
+| `richClipboard` | Read, write or cancellation request | Transfer text, HTML or PNG data through the browser clipboard. |
+| `files` | Picker, drag feedback, write or release request | Use browser file handles and downloads. |
+| `browser` | Platform command | Control navigation, page title, leave confirmation, screen wake lock, keyboard lock and fullscreen. |
+| `gpuFallback` | Stage and reason | Dispatch the browser GPU fallback event. |
 | `error` | Error message string | Report a fatal worker failure. |
 
 `send` returns a boolean. Unknown types, values outside protocol bounds and sends
@@ -117,7 +123,7 @@ activation.
 
 ## Input event schema
 
-Each event is a flat object with a string `type`. Fields in each row are present.
+Each event has a string `type`. Fields in each row are present.
 Modifier flags are the booleans `altKey`, `ctrlKey`, `metaKey` and `shiftKey`.
 
 | `type` | Remaining fields |
@@ -125,8 +131,10 @@ Modifier flags are the booleans `altKey`, `ctrlKey`, `metaKey` and `shiftKey`.
 | `pointerdown`, `pointermove`, `pointerup`, `pointercancel`, `pointerleave` | Numeric `x`, `y`, `pointerId`, `button`, `buttons`, `pressure`, `tangentialPressure`, `tiltX`, `tiltY`, `twist`, `width` and `height`. String `pointerType`, boolean `isPrimary`, and modifier flags. |
 | `wheel` | Numeric `x`, `y`, `deltaX`, `deltaY`, integer `deltaMode` and modifier flags. |
 | `keydown`, `keyup` | String `key` and `code`. Boolean `repeat`, `isComposing` and `textInput` (the event targets the textarea), and modifier flags. |
-| `compositionstart`, `compositionupdate`, `compositionend`, `input`, `paste` | String `text`. |
-| `copy`, `cut`, `shutdown` | Type only. |
+| `compositionstart`, `compositionupdate`, `compositionend`, `input` | String `text`. |
+| `selection` | Mirror revision and UTF-16 anchor and focus offsets. |
+| `richClipboard`, `files`, `accessibility`, `browser` | A `value` containing a typed event, action or reply for the corresponding service. |
+| `shutdown` | Type only. |
 | `resize` | Integer physical `width`, `height` and numeric `scale`. |
 | `focus` | Boolean `focused`. |
 | `visibility` | Boolean `visible`. |
@@ -137,15 +145,15 @@ CSS pixels and pressure is normalized by the DOM. Wheel deltas retain DOM units
 (`0` pixels, `1` lines, `2` pages). Only the textarea emits plain `input`.
 `compositionend` carries the IME commit, with empty text on cancellation. Key
 events still arrive for clipboard shortcuts. Native `paste`, `copy` and `cut`
-events carry the clipboard action, so the app should suppress a corresponding
-shortcut action from its key handler.
+events supply the clipboard action. Rune suppresses duplicate edit commands.
 
 Each direction keeps one acknowledged batch of up to 16 events in flight and
-queues up to 64 additional events. Each batch or queue carries at most 262,144
-UTF-16 code units of text. Adjacent queued moves for the same pointer with the
+queues up to 64 additional events. The input text budget per batch or queue is 262,144
+UTF-16 code units. Service payloads have separate limits. Adjacent queued moves for the same pointer with the
 same buttons, resizes, and updates to the same composition may be replaced by
-their latest value. Input text and clipboard strings are limited to 65,536 code
-units, cursor strings to 512, and error messages to 2,048. The protocol stops the
+their latest value. Input text is limited to 65,536 code units per event,
+cursor strings to 512, and error messages to 2,048. Clipboard text and HTML
+are each capped at 16 million UTF-16 units and PNGs at 32 MiB. The protocol stops the
 host on overflow or malformed packets. App-owned MessagePorts follow the app's
 own protocol and flow control.
 
@@ -166,26 +174,48 @@ wheel, primary pointer focus and context menu defaults. It cancels navigation
 keys on the surface and leaves ordinary typing to the textarea. A worker cannot
 retroactively prevent a browser default action.
 
-## Scope of the worker path
+## Application surfaces
 
-The existing document backend uses Rune's window event loop, DOM canvas lookup,
-synchronous input callbacks and page integrations. The worker branches before
-canvas lookup, starts the same pending application and owns its thread-local
-runtime, frame clock and renderers. Only the worker acquires contexts. CPU strips
-stay there. A hidden GPU submission must validate and complete before switching.
-Device loss falls back to CPU where the scene permits. Use the default build with
-`cpu-boot` for software rendering. `CpuFirst::Only` forces CPU. Other startup
-preferences use the worker's CPU-first policy. There is no GPU recovery retry.
+For a shared-state island, put a canvas with the requested ID in the page
+and call `app.web_island("pane", view)` as usual. The host resolves the ID and
+temporarily replaces that canvas with the two rendering surfaces. It restores
+the original node on unmount. Each island has its own input port and frame
+clock. All views share the same WASM instance. Up to 32 islands can be mounted
+alongside the primary app. ID resolution is asynchronous. Check the returned
+island handle for mount errors.
 
-This is a single fixed-size host region that follows container size and DPR.
-Use the document backend for islands, nested windows, overlays, static documents,
-DOM accessibility mirrors, browser navigation, native surfaces, drag/drop, file
-dialogs, rich clipboard, menus and other DOM platform commands. The textarea has
-no full selection or caret geometry mirror. Native paste and plain text writes
-are supported, and programmatic clipboard reads return empty. The worker takes
-the full frame path, without the document shell's retained pose optimizations,
-frame reports, background timer parity or per-window pacing policies. Hidden
-tabs may suspend worker rAF, including before readiness.
+The worker updates the accessibility mirror with keyed patches, one acknowledged
+32 KiB chunk at a time. A patch larger than 4 MiB clears the mirror. Rune retries
+a snapshot when the runtime changes again. The text proxy uses the same bounded
+editing context as the document backend. Selection messages carry a revision so
+a stale selection cannot change a different field.
+
+Native paste carries text, HTML, images and file references. Browser clipboard
+permissions still apply. The host starts a clipboard write during a copy or cut
+gesture when the browser supports deferred clipboard data. File pickers use
+the current activation or ask for a fresh click if it expired. OS file and text
+drops deliver browser handles or text. The application cannot cancel a browser
+event retroactively. A successful navigation request in the worker means the
+document accepted the message. Browser policies can still prevent the action.
+
+## Frame lifecycle
+
+Only the worker acquires rendering contexts. CPU strips stay in the worker.
+A hidden WebGPU submission must validate and complete before switching.
+Use the default build with `cpu-boot` for software rendering. `CpuFirst::Only`
+forces CPU. Other preferences use CPU-first startup. Device loss falls back
+to CPU where the scene permits. The worker does not retry GPU initialization.
+`on_frame_encoded` measures application frame production. Browser presentation
+can occur later.
+
+Hidden tabs use timed wakes for pending application deadlines and stop ticking
+presentation animations. Browsers can throttle these timers or suspend the
+worker. Restoring visibility schedules a fresh frame.
+
+Use the document backend for static document layouts, direct DOM canvas handles,
+in-canvas windows and overlays, native view embedding and page menus. The worker
+renders whole frames and does not implement retained pose shortcuts or per-window
+pacing policies. Automatic selection checks browser capabilities only.
 
 ## Browser verification
 
@@ -203,3 +233,13 @@ Use HTTPS or localhost. WebGPU availability depends on the worker, adapter and d
 - In auto mode, fail a pre-start import and verify a single main launch. Fail
   the app export separately and verify that the host reports the error without
   restarting the app. Shut down and mount again with fresh ports.
+
+- Tab through mirrored controls and activate a button from the accessibility tree.
+  Check caret position, backward selection and IME placement after scrolling.
+- Paste formatted text and an image, drop files and text, open and save a file,
+  and cancel a picker after activation expires. Repeat with clipboard access denied.
+- Mount an island by ID, edit shared state in each view, then unmount and remount it.
+  Check that shutdown restores the original canvas.
+- Observe a scheduled application timer while hidden, then reveal the tab. Check
+  that an idle tab schedules no more draws. Exercise back/forward navigation,
+  fullscreen changes and reduced-motion preferences.

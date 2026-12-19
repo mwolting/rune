@@ -24,7 +24,8 @@ function mainSession(mount, container, onError) {
 }
 
 // The build binds both URLs relative to rune.js, even on nested document routes.
-export function createLauncher(appUrl, wasmUrl) {
+export function createLauncher(appUrl, wasmUrl, assets = {}) {
+    const loaders = Object.fromEntries(Object.entries(assets).map(([key, url]) => [key, new URL(url, appUrl).href]));
     return function launch({
         backend = 'auto', container = globalThis.document?.body,
         imports = [], start = null, main, onError, ...options
@@ -39,11 +40,11 @@ export function createLauncher(appUrl, wasmUrl) {
                 await import(url);
                 if (stopped()) return;
             }
-            await initialize({appUrl, wasmUrl, startExport: start}, url => import(url), stopped);
+            await initialize({appUrl, wasmUrl, loaders, startExport: start}, url => import(url), stopped);
         });
         if (backend === 'main') return mainSession(mount, container, onError);
         return launchRuneWorker({
-            ...options, container, appUrl, wasmUrl, preStart, startExport: start, onError,
+            ...options, container, appUrl, wasmUrl, loaders, preStart, startExport: start, onError,
             fallback: backend === 'auto' ? mount : undefined,
         });
     };

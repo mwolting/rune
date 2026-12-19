@@ -2223,6 +2223,14 @@ fi
         assert.ok(report.split.chunks[0].sizes.brotli > 0);
         assert.equal(report.split.totals.module_count, 3);
 
+        execFileSync('bash', [SCRIPT, 'demo', '--worker', '--split', '--out', ws.out], {
+            cwd: ws.dir, env: cleanEnv,
+        });
+        const launcher = readFileSync(join(ws.out, 'rune.js'), 'utf8');
+        for (const file of ['chunk-loader.js', 'split-manifest.json']) {
+            assert.ok(launcher.includes('./' + file + '?v=' + sha256_16(join(ws.out, file))));
+        }
+
         // 9. Switching back from --split to a standard build prunes split artifacts, keeps user files, and omits split report
         writeFileSync(join(ws.out, 'user-note.txt'), 'keep me');
         const nonSplitJsonOut = execFileSync(
@@ -4604,6 +4612,9 @@ test('--worker stages a versioned launcher, supports custom HTML and prunes the 
         assert.equal(existsSync(launcher), false);
         assert.equal(existsSync(join(out, graph, 'bootstrap.mjs')), false);
         assert.equal(readFileSync(index, 'utf8'), 'custom');
+        build('--worker', '--dual-gpu', '--no-html');
+        assert.ok(readFileSync(launcher, 'utf8').includes('./loader.js?v=' + sha256_16(join(out, 'loader.js'))));
+        build();
         writeFileSync(launcher, 'custom launcher');
         assert.throws(() => build('--worker'), /refusing to overwrite existing custom/);
         assert.equal(readFileSync(launcher, 'utf8'), 'custom launcher');

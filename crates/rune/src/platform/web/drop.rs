@@ -24,7 +24,7 @@ extern "C" {
     fn sync_drop_claimed(handle: &JsValue, claimed: bool);
 }
 
-fn parse_effect_allowed(raw: Option<&str>) -> DragOperations {
+pub(super) fn parse_effect_allowed(raw: Option<&str>) -> DragOperations {
     match raw.unwrap_or("all") {
         "none" => DragOperations::default(),
         "copy" => DragOperations::COPY,
@@ -37,7 +37,7 @@ fn parse_effect_allowed(raw: Option<&str>) -> DragOperations {
     }
 }
 
-fn format_drop_effect(op: Option<DragOperation>) -> &'static str {
+pub(super) fn format_drop_effect(op: Option<DragOperation>) -> &'static str {
     match op {
         Some(DragOperation::Copy) => "copy",
         Some(DragOperation::Move) => "move",
@@ -48,13 +48,13 @@ fn format_drop_effect(op: Option<DragOperation>) -> &'static str {
     }
 }
 
-fn drag_point(rt: &crate::runtime::RuntimeCore, event: &rune_json::Value) -> Option<(f32, f32)> {
+pub(super) fn drag_point(rt: &crate::runtime::RuntimeCore, event: &rune_json::Value) -> Option<(f32, f32)> {
     let (x, y) = event["x"].as_f64().zip(event["y"].as_f64())?;
     let (vx, vy) = crate::input::host_events::window_point(rt, x as f32, y as f32);
     Some((vx, vy + rt.page_window().0))
 }
 
-fn drag_mods(event: &rune_json::Value) -> crate::Mods {
+pub(super) fn drag_mods(event: &rune_json::Value) -> crate::Mods {
     crate::input::key_table::web_mods(
         event["shift"].as_bool().unwrap_or(false),
         event["ctrl"].as_bool().unwrap_or(false),
@@ -63,7 +63,7 @@ fn drag_mods(event: &rune_json::Value) -> crate::Mods {
     )
 }
 
-fn claim_drop_handles(files: &rune_json::Value) -> Vec<FileHandle> {
+pub(super) fn claim_drop_handles(files: &rune_json::Value) -> Vec<FileHandle> {
     let Some(files) = files.as_array() else { return Vec::new() };
     files
         .iter()

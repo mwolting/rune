@@ -1,12 +1,12 @@
-//! Browser `wasm32` bridge for lazy split-chunk loading via `window.__runeSplitLoad`.
+//! Browser `wasm32` bridge for lazy split-chunk loading via `globalThis.__runeSplitLoad`.
 //!
-//! `window.__runeSplitLoad(logical_name)` is emitted by `scripts/web-build.sh --split` (`#6720`)
-//! and backed by `web-chunk-loader.mjs` (`#7574`), which sets `window.__runeBuildId`, validates
+//! `globalThis.__runeSplitLoad(logical_name)` is emitted by `scripts/web-build.sh --split` (`#6720`)
+//! and backed by `web-chunk-loader.mjs` (`#7574`), which sets `globalThis.__runeBuildId`, validates
 //! `main`'s `rune_build_id` against `split-manifest.json`'s `build_id`, and resolves with
 //! `{ exports, buildId }` (or rejects with a `Stale` error carrying
 //! `{ code: "stale", expected, found }`).
 //!
-//! When `window.__runeSplitLoad` is absent (for example on a non-split build), [`ensure_loaded`]
+//! When `globalThis.__runeSplitLoad` is absent (for example on a non-split build), [`ensure_loaded`]
 //! and [`load_chunk`] fail closed with [`SplitError::Compile`]. Any missing, malformed (not 16
 //! lowercase ASCII hex characters), or mismatched build ID fails closed with [`SplitError::Stale`].
 
@@ -44,9 +44,9 @@ struct WaiterSlot {
 
 struct WebSplitRuntime {
     start: rune_core::time::Instant,
-    /// `Some(id)` when the page shell exposed `window.__runeBuildId` / `window.rune_build_id` (or
+    /// `Some(id)` when the page shell exposed `globalThis.__runeBuildId` / `globalThis.rune_build_id` (or
     /// once pinned from the first active validated `#7574` chunk load). `None` initially if
-    /// `web-chunk-loader.mjs` has not published `window.__runeBuildId` yet.
+    /// `web-chunk-loader.mjs` has not published `globalThis.__runeBuildId` yet.
     expected_build_id: Option<Box<str>>,
     loader: SplitLoader,
     waiters: HashMap<CallerId, WaiterSlot>,
@@ -109,19 +109,17 @@ pub fn is_chunk_loaded(chunk: &str) -> bool {
     with_runtime(|rt| rt.loader.is_loaded(chunk))
 }
 
-/// Reads the logical split chunk names exposed by `window.__runeSplitChunks()` (installed by
+/// Reads the logical split chunk names exposed by `globalThis.__runeSplitChunks()` (installed by
 /// `web-chunk-loader.mjs` on `--split` builds), returning an empty `Vec` when absent.
 pub fn manifest_chunks() -> Vec<Box<str>> {
-    let Some(window) = web_sys::window() else {
-        return Vec::new();
-    };
-    let Ok(prop) = js_sys::Reflect::get(&window, &JsValue::from_str("__runeSplitChunks")) else {
+    let global = js_sys::global();
+    let Ok(prop) = js_sys::Reflect::get(&global, &JsValue::from_str("__runeSplitChunks")) else {
         return Vec::new();
     };
     let Ok(func) = prop.dyn_into::<js_sys::Function>() else {
         return Vec::new();
     };
-    let Ok(ret) = func.call0(&window) else {
+    let Ok(ret) = func.call0(&global) else {
         return Vec::new();
     };
     if !js_sys::Array::is_array(&ret) {
@@ -143,7 +141,7 @@ pub fn manifest_chunks() -> Vec<Box<str>> {
 /// Starts a background fetch and compile of `chunk` if it is not already loading or loaded.
 ///
 /// Safe no-op when `chunk` is empty or when the page was not built with `--split`
-/// (`window.__runeSplitLoad` is absent). Concurrent foreground calls to [`ensure_loaded`]
+/// (`globalThis.__runeSplitLoad` is absent). Concurrent foreground calls to [`ensure_loaded`]
 /// coalesce onto the in-flight prefetch.
 pub fn prefetch(chunk: &str) {
     if chunk.is_empty() || !has_js_split_load() {
@@ -157,7 +155,7 @@ pub fn prefetch(chunk: &str) {
     dispatch_effects(effects);
 }
 
-/// Queues every chunk listed by `window.__runeSplitChunks()` for background prefetching under
+/// Queues every chunk listed by `globalThis.__runeSplitChunks()` for background prefetching under
 /// [`idle_prefetch_policy`], draining one chunk per browser idle slice via `requestIdleCallback`
 /// (with a 50 ms `setTimeout` fallback on browsers without `requestIdleCallback`).
 pub fn prefetch_idle() {
@@ -210,10 +208,8 @@ pub fn prefetch_idle_cancel() {
 }
 
 fn read_connection_hints() -> ConnectionHints {
-    let Some(window) = web_sys::window() else {
-        return ConnectionHints::default();
-    };
-    let Ok(navigator) = js_sys::Reflect::get(&window, &JsValue::from_str("navigator")) else {
+    let global = js_sys::global();
+    let Ok(navigator) = js_sys::Reflect::get(&global, &JsValue::from_str("navigator")) else {
         return ConnectionHints::default();
     };
     if !navigator.is_object() {
@@ -237,10 +233,8 @@ fn read_connection_hints() -> ConnectionHints {
 }
 
 fn has_js_split_load() -> bool {
-    let Some(window) = web_sys::window() else {
-        return false;
-    };
-    js_sys::Reflect::get(&window, &JsValue::from_str("__runeSplitLoad"))
+    let global = js_sys::global();
+    js_sys::Reflect::get(&global, &JsValue::from_str("__runeSplitLoad"))
         .ok()
         .is_some_and(|prop| prop.dyn_into::<js_sys::Function>().is_ok())
 }
@@ -278,11 +272,8 @@ fn cancel_idle_timer(timer: IdleTimer) {
 }
 
 fn schedule_next_idle_slice() {
-    let Some(window) = web_sys::window() else {
-        drop(with_runtime(|rt| rt.idle_timer.take()));
-        return;
-    };
-    let Some(timer) = IdleTimer::idle_or_timeout(window.as_ref(), None, 50, drain_one_idle_chunk)
+    let global = js_sys::global();
+    let Some(timer) = IdleTimer::idle_or_timeout(global.as_ref(), None, 50, drain_one_idle_chunk)
         .filter(IdleTimer::is_pending)
     else {
         return;
@@ -298,11 +289,11 @@ fn schedule_next_idle_slice() {
     drop(stale);
 }
 
-/// Directly invokes `window.__runeSplitLoad(logical_name)` (emitted by
+/// Directly invokes `globalThis.__runeSplitLoad(logical_name)` (emitted by
 /// `scripts/web-build.sh --split`, `#6720` / `web-chunk-loader.mjs`, `#7574`) and validates the
 /// returned 16-char lowercase hex chunk `buildId`.
 ///
-/// Fails closed if `window.__runeSplitLoad` is missing ([`SplitError::Compile`]), or if the
+/// Fails closed if `globalThis.__runeSplitLoad` is missing ([`SplitError::Compile`]), or if the
 /// resolved payload omits or returns a malformed/mismatched `buildId` ([`SplitError::Stale`]).
 pub async fn load_chunk(logical_name: &str) -> Result<Box<str>, SplitError> {
     let expected_build = read_main_build_id();
@@ -492,9 +483,7 @@ fn dispatch_effects_with_stale(
 /// Arms a browser `setTimeout` for `deadline_at`, rearming if the callback fires early while
 /// `attempt` is still in flight. Returns `false` if timer registration fails.
 fn arm_deadline_timer(chunk: Box<str>, attempt: Attempt, deadline_at: f64) -> bool {
-    let Some(window) = web_sys::window() else {
-        return false;
-    };
+    let global = js_sys::global();
     let remaining_secs = with_runtime(|rt| (deadline_at - rt.now_secs()).max(0.0));
     let delay_ms = (remaining_secs * 1000.0)
         .ceil()
@@ -517,15 +506,13 @@ fn arm_deadline_timer(chunk: Box<str>, attempt: Attempt, deadline_at: f64) -> bo
             dispatch_effects(fail_effects);
         }
     });
-    window
-        .set_timeout_with_callback_and_timeout_and_arguments_0(cb.unchecked_ref(), delay_ms)
-        .is_ok()
+    rune_core::time::web_timers::set_timeout(&global, &cb, delay_ms).is_some()
 }
 
 fn read_main_build_id() -> Option<Box<str>> {
-    let window = web_sys::window()?;
+    let global = js_sys::global();
     for key in ["__runeBuildId", "rune_build_id"] {
-        if let Ok(prop) = js_sys::Reflect::get(&window, &JsValue::from_str(key)) {
+        if let Ok(prop) = js_sys::Reflect::get(&global, &JsValue::from_str(key)) {
             if !prop.is_undefined() && !prop.is_null() {
                 return Some(prop.as_string().unwrap_or_default().into_boxed_str());
             }
@@ -545,24 +532,24 @@ async fn invoke_js_load(
     }
 }
 
-/// Invokes `window.__runeSplitLoad(logical_name)`, emitted by `scripts/web-build.sh --split`
+/// Invokes `globalThis.__runeSplitLoad(logical_name)`, emitted by `scripts/web-build.sh --split`
 /// (`#6720`), failing closed with [`SplitError::Compile`] if the browser shell hook is absent.
 fn start_js_load(logical_name: &str) -> Result<js_sys::Promise, SplitError> {
-    let window = web_sys::window().ok_or(SplitError::Compile)?;
-    let prop = js_sys::Reflect::get(&window, &JsValue::from_str("__runeSplitLoad"))
+    let global = js_sys::global();
+    let prop = js_sys::Reflect::get(&global, &JsValue::from_str("__runeSplitLoad"))
         .map_err(|_| SplitError::Compile)?;
     let func = prop
         .dyn_into::<js_sys::Function>()
         .map_err(|_| SplitError::Compile)?;
     let ret = func
-        .call1(&window, &JsValue::from_str(logical_name))
+        .call1(&global, &JsValue::from_str(logical_name))
         .map_err(|err| classify_js_error(&err))?;
     ret.dyn_into::<js_sys::Promise>()
         .map_err(|_| SplitError::Compile)
 }
 
 /// Extracts and validates the 16-char lowercase ASCII hex `buildId` returned by
-/// `window.__runeSplitLoad` (`{ exports, buildId }` from `#7574`'s `web-chunk-loader.mjs`, or a
+/// `globalThis.__runeSplitLoad` (`{ exports, buildId }` from `#7574`'s `web-chunk-loader.mjs`, or a
 /// bare 16-char lowercase hex string).
 ///
 /// Any missing, malformed, or mismatched `buildId` fails closed with [`SplitError::Stale`].

@@ -1,6 +1,8 @@
+import { mountIsland, MAX_ISLANDS } from './islands.mjs';
+import { snapshot } from './browser.mjs';
 import { installInput } from './input.mjs';
 import {
-    VERSION, MAX_IMPORTS, MAX_PORTS, coalesceInput, control, mailbox, object,
+    services, VERSION, MAX_IMPORTS, MAX_PORTS, coalesceInput, control, mailbox, object,
     validInput, validOutput, validPortName, validSize, validStartupData, validStartExport, validUrl,
 } from './protocol.mjs';
 
@@ -29,9 +31,9 @@ const SHUTDOWN_TIMEOUT = 100;
  * @returns {{ready: Promise<'worker' | 'fallback'>, shutdown: () => void}}
  */
 export function launchRuneWorker({
-    container, appUrl, wasmUrl = null, preStart = [], ports = {}, startupData = null,
+    container, appUrl, wasmUrl = null, loaders = {}, preStart = [], ports = {}, startupData = null,
     startExport = null, onGesture, fallback, onError, startupTimeoutMs = 15_000,
-}) {
+}, island) {
     const document = container?.ownerDocument;
     const window = document?.defaultView;
     if (!window || !(container instanceof window.HTMLElement)) {
@@ -70,7 +72,7 @@ export function launchRuneWorker({
     }
 
     const { promise: ready, resolve, reject } = deferred();
-    let phase = 'starting';
+    let phase = island ? 'starting-app' : 'starting';
     let worker;
     let channel;
     let root;
@@ -108,7 +110,12 @@ export function launchRuneWorker({
         const canFallback = phase === 'starting' && fallback;
         phase = canFallback ? 'fallback' : 'failed';
         teardown();
-        worker?.terminate();
+        if (island) {
+            island.port.postMessage({kind: 'shutdown'});
+            island.port.close();
+            island.close();
+        }
+        else worker?.terminate();
         worker = undefined;
         report(error);
         if (!canFallback) {
@@ -153,7 +160,8 @@ export function launchRuneWorker({
             function terminate() {
                 window.clearTimeout(timer);
                 closing.removeEventListener('message', onStopped);
-                closing.terminate();
+                if (island) closing.close();
+                else closing.terminate();
             }
             function onStopped({ data }) {
                 if (control(data, 'stopped')) terminate();
@@ -219,7 +227,9 @@ export function launchRuneWorker({
             canvas.height = size.height;
         }
 
-        const launched = new window.Worker(BOOTSTRAP_URL, { type: 'module', name: 'rune' });
+        const islands = new Map();
+        cleanup.push(() => { for (const close of islands.values()) close(); });
+        const launched = island?.port ?? new window.Worker(BOOTSTRAP_URL, { type: 'module', name: 'rune' });
         worker = launched;
         channel = mailbox({
             post: message => launched.postMessage(message),
@@ -229,9 +239,29 @@ export function launchRuneWorker({
             coalesce: coalesceInput,
             fail,
         });
+        const mounted = new Map();
+        for (const [type, service] of Object.entries(services)) {
+            const handle = service.mount(root, value => channel?.send({type, value}), report);
+            cleanup.push(() => dispose(handle.dispose));
+            mounted.set(type, handle);
+        }
         const input = installInput(root, field, { listen, emit: event => channel?.send(event), onGesture, report });
         listen(launched, 'message', ({ data }) => {
-            if (control(data, 'startingApp') && phase === 'starting') {
+            if (island && control(data, 'detach')) {
+                island.close();
+            } else if (!island && data?.kind === 'mountIsland' && data.port instanceof window.MessagePort) {
+                const {id, port} = data;
+                try {
+                    if (typeof id !== 'string' || !id || id.length > 4096 || islands.has(id)
+                        || islands.size >= MAX_ISLANDS) throw new Error('Invalid Rune island target');
+                    const close = mountIsland(document, id, port, launchRuneWorker, onGesture, report, () => islands.delete(id));
+                    islands.set(id, close);
+                } catch (error) {
+                    port.postMessage({kind: 'failure', message: error.message});
+                    port.close();
+                    report(error);
+                }
+            } else if (control(data, 'startingApp') && phase === 'starting') {
                 phase = 'starting-app';
                 try {
                     launched.postMessage({ kind: 'startApp' });
@@ -251,11 +281,12 @@ export function launchRuneWorker({
         });
         listen(launched, 'messageerror', () => fail(new Error('Could not decode a Rune worker message')));
 
+        island?.port.start();
         const cpuSurface = cpu.transferControlToOffscreen();
         const gpuSurface = gpu.transferControlToOffscreen();
         launched.postMessage({
-            kind: 'init', version: VERSION, appUrl, wasmUrl, preStart, startExport, startupData,
-            ports: Object.fromEntries(portEntries), cpu: cpuSurface, gpu: gpuSurface, size, visible, dark,
+            kind: 'init', version: VERSION, appUrl, wasmUrl, loaders, preStart, startExport, startupData,
+            browser: snapshot(document), ports: Object.fromEntries(portEntries), cpu: cpuSurface, gpu: gpuSurface, size, visible, dark,
             focused: document.hasFocus() && root.contains(document.activeElement),
         }, [cpuSurface, gpuSurface, ...portList]);
 
@@ -313,6 +344,10 @@ export function launchRuneWorker({
         }
 
         function onOutput({ type, value }) {
+            if (mounted.has(type)) {
+                mounted.get(type).receive(value);
+                return;
+            }
             switch (type) {
                 case 'ready':
                     if (phase === 'starting-app') {
@@ -323,6 +358,11 @@ export function launchRuneWorker({
                         fail(new Error('Rune worker painted before app startup'));
                     }
                     break;
+                case 'gpuFallback':
+                    cpu.dispatchEvent(new window.CustomEvent('runegpufallback', {
+                        detail: value, bubbles: true, cancelable: true,
+                    }));
+                    break;
                 case 'gpu':
                 case 'cpu':
                     cpu.style.opacity = type === 'cpu' ? '1' : '0';
@@ -331,17 +371,14 @@ export function launchRuneWorker({
                 case 'cursor':
                     root.style.cursor = value;
                     break;
+                case 'mirror':
+                    input.syncMirror(value);
+                    break;
+                case 'caret':
+                    input.caret(value);
+                    break;
                 case 'textInput':
                     input.setTextInput(value);
-                    break;
-                case 'clipboard':
-                    try {
-                        const clipboard = window.navigator.clipboard;
-                        if (!clipboard?.writeText) throw new Error('Rune worker requires document clipboard write access');
-                        Promise.resolve(clipboard.writeText(value)).catch(error => { if (active()) report(error); });
-                    } catch (error) {
-                        report(error);
-                    }
                     break;
                 case 'error':
                     fail(new Error(value));

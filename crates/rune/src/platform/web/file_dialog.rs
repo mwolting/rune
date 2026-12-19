@@ -24,6 +24,15 @@ extern "C" {
 /// Presents a pending handle-based file dialog through the browser picker, or refuses path/folder
 /// dialogs that require local filesystem paths.
 pub(super) fn flush(rt: &mut RuntimeCore, bridge_handle: &JsValue) {
+    flush_with(rt, |id, kind, multiple, filters, name, title| {
+        open_file_picker(bridge_handle, id, kind, multiple, filters, name, title);
+    });
+}
+
+pub(super) fn flush_with(
+    rt: &mut RuntimeCore,
+    open: impl FnOnce(f64, &str, bool, &str, &str, &str),
+) {
     if let Some((id, _)) = rt.take_photo_picker() {
         rt.answer_file_dialog(id, Ok(DialogAnswer::Unsupported));
         return;
@@ -62,8 +71,7 @@ pub(super) fn flush(rt: &mut RuntimeCore, bridge_handle: &JsValue) {
         FileDialogKind::Save => "save",
         FileDialogKind::Folder => "folder",
     };
-    open_file_picker(
-        bridge_handle,
+    open(
         id as f64,
         kind_str,
         multiple,

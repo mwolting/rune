@@ -1,3 +1,10 @@
+import * as accessibility from './accessibility.mjs';
+import * as browser from './browser.mjs';
+import * as files from './files.mjs';
+import * as richClipboard from './clipboard.mjs';
+
+export const services = {accessibility, browser, files, richClipboard};
+
 export const VERSION = 1;
 export const MAX_TEXT = 65_536;
 export const MAX_URL = 8_192;
@@ -29,23 +36,31 @@ const key = {
     ...modifiers,
 };
 const text = { text: string(MAX_TEXT) };
+const selection = {revision: integer(0, 0xffff_ffff), anchor: integer(0, MAX_TEXT), focus: integer(0, MAX_TEXT)};
 // The CPU renderer is the first surface and caps each dimension at 8192.
 const size = { width: integer(1, 8_192), height: integer(1, 8_192), scale: number(0.1, 16) };
 const inputs = {
     pointerdown: pointer, pointermove: pointer, pointerup: pointer, pointercancel: pointer, pointerleave: pointer,
     wheel: { x: coordinate, y: coordinate, deltaX: coordinate, deltaY: coordinate, deltaMode: integer(0, 2), ...modifiers },
-    keydown: key, keyup: key,
+    keydown: key, keyup: key, selection,
     compositionstart: text, compositionupdate: text, compositionend: text, input: text,
-    paste: text, copy: {}, cut: {},
+    ...Object.fromEntries(Object.entries(services).map(([name, service]) => [name, {value: service.validResponse}])),
     resize: size, focus: { focused: bool }, visibility: { visible: bool }, colorScheme: { dark: bool },
 };
 const outputs = {
     ready: value => value === null,
     gpu: value => value === null,
+    gpuFallback: value => fields(value, {
+        stage: stage => ['init', 'device_lost', 'shader', 'handover_timeout'].includes(stage),
+        reason: string(2048),
+    }),
     cpu: value => value === null,
     cursor: string(512),
     textInput: bool,
-    clipboard: string(MAX_TEXT),
+    caret: value => fields(value, {x: coordinate, y: coordinate, w: coordinate, h: coordinate}),
+    mirror: value => fields(value, {...selection, ...text, mode: string(32), autocomplete: string(128),
+        secure: bool, reset: bool}) && (!value.secure || value.text === ''),
+    ...Object.fromEntries(Object.entries(services).map(([name, service]) => [name, service.validRequest])),
     error: string(2_048),
 };
 
@@ -132,11 +147,13 @@ export function coalesceInput(previous, next) {
     if (previous?.type !== next.type) return false;
     if (next.type === 'pointermove') return previous.pointerId === next.pointerId
         && previous.buttons === next.buttons && previous.button === next.button;
+    if (next.type === 'files') return previous.value.kind === next.value.kind
+        && next.value.kind.endsWith('_drag_over') && previous.value.drag === next.value.drag;
     return next.type === 'resize' || next.type === 'compositionupdate';
 }
 
 export function coalesceOutput(previous, next) {
-    return previous?.type === next.type && (next.type === 'cursor' || next.type === 'textInput');
+    return previous?.type === next.type && (next.type === 'cursor' || next.type === 'textInput' || next.type === 'caret');
 }
 
 // Each direction has one acknowledged batch in flight. A receiver can hold that

@@ -1,12 +1,24 @@
+import { validSnapshot } from './browser.mjs';
+import { MAX_ISLANDS } from './islands.mjs';
 import { initialize } from './startup.mjs';
 import {
     VERSION, MAX_IMPORTS, MAX_PORTS, coalesceOutput, control, errorMessage, mailbox, object,
     validInput, validOutput, validPortName, validSize, validStartupData, validStartExport, validUrl,
 } from './protocol.mjs';
 
+function validLoaders(loaders = {}) {
+    if (!object(loaders)) return false;
+    switch (Object.keys(loaders).sort().join(',')) {
+        case '': return true;
+        case 'variants': return validUrl(loaders.variants);
+        case 'chunkLoader,manifest': return validUrl(loaders.chunkLoader) && validUrl(loaders.manifest);
+        default: return false;
+    }
+}
+
 function validInit(message, scope) {
     if (!object(message) || message.kind !== 'init' || message.version !== VERSION
-        || !validUrl(message.appUrl) || (message.wasmUrl !== null && !validUrl(message.wasmUrl))
+        || !validSnapshot(message.browser) || !validLoaders(message.loaders) || !validUrl(message.appUrl) || (message.wasmUrl !== null && !validUrl(message.wasmUrl))
         || !Array.isArray(message.preStart) || message.preStart.length > MAX_IMPORTS
         || !Array.from(message.preStart).every(validUrl)
         || !validStartupData(message.startupData) || !validStartExport(message.startExport)
@@ -21,6 +33,10 @@ function validInit(message, scope) {
 }
 
 export function installWorker(scope, load = url => import(url)) {
+    installSurface(scope, load, scope);
+}
+
+function installSurface(scope, load, endpoint, child) {
     let phase = 'waiting';
     let context;
     let callback;
@@ -28,13 +44,16 @@ export function installWorker(scope, load = url => import(url)) {
     let announcedReady = false;
     let surface = 'cpu';
     const channel = mailbox({
-        post: message => scope.postMessage(message),
+        post: message => endpoint.postMessage(message),
         incoming: validInput,
         outgoing: validOutput,
         canReceive: () => phase === 'running' && typeof callback === 'function',
         coalesce: coalesceOutput,
         receive(event) {
             switch (event.type) {
+                case 'browser':
+                    if (event.value.kind === 'location') scope.__runeWorker.href = event.value.href;
+                    break;
                 case 'resize':
                     context.width = event.width;
                     context.height = event.height;
@@ -57,12 +76,17 @@ export function installWorker(scope, load = url => import(url)) {
 
     function stop() {
         phase = 'stopped';
+        if (context) {
+            context.closed = true;
+            context.dispose?.();
+        }
+        child?.release();
         permitImport?.();
         permitImport = undefined;
         channel.stop();
-        scope.removeEventListener('message', onMessage);
-        scope.removeEventListener('messageerror', onMessageError);
-        scope.removeEventListener('unhandledrejection', onRejection);
+        endpoint.removeEventListener('message', onMessage);
+        endpoint.removeEventListener('messageerror', onMessageError);
+        endpoint.removeEventListener('unhandledrejection', onRejection);
         if (context) {
             for (const port of Object.values(context.ports)) port.close();
             if (scope.__runeWorker === context) delete scope.__runeWorker;
@@ -72,9 +96,10 @@ export function installWorker(scope, load = url => import(url)) {
 
     function fail(error) {
         if (phase === 'stopped') return;
+        child?.reject(error);
         stop();
-        scope.postMessage({ kind: 'failure', message: errorMessage(error) });
-        scope.close?.();
+        endpoint.postMessage({ kind: 'failure', message: errorMessage(error) });
+        endpoint.close?.();
     }
 
     function send(type, value) {
@@ -102,7 +127,7 @@ export function installWorker(scope, load = url => import(url)) {
             if (!validInit(message, scope)) throw new Error('Invalid Rune worker launch message');
             const { cpu, gpu, size, visible, focused, dark, startupData } = message;
             const ports = Object.freeze(Object.assign(Object.create(null), message.ports));
-            context = { cpu, gpu, ...size, visible, focused, dark, startupData, ports, send };
+            context = { cpu, gpu, ...message.browser, ...size, visible, focused, dark, startupData, ports, send };
             Object.defineProperty(context, 'event', {
                 enumerable: true,
                 get: () => callback,
@@ -111,6 +136,23 @@ export function installWorker(scope, load = url => import(url)) {
                     callback = value;
                     queueMicrotask(channel.resume);
                 },
+            });
+            if (child) {
+                phase = 'running';
+                context.detach = () => endpoint.postMessage({kind: 'detach'});
+                child.resolve(context);
+                return;
+            }
+            const islands = new Set();
+            context.mountIsland = id => new Promise((resolve, reject) => {
+                if (phase === 'stopped' || islands.size >= MAX_ISLANDS || islands.has(id)) {
+                    throw new Error('Rune island unavailable or already mounted: ' + id);
+                }
+                const {port1, port2} = new scope.MessageChannel();
+                islands.add(id);
+                installSurface(scope, load, port1, {resolve, reject, release: () => islands.delete(id)});
+                port1.start();
+                endpoint.postMessage({kind: 'mountIsland', id, port: port2}, [port2]);
             });
             scope.__runeWorker = context;
 
@@ -121,7 +163,7 @@ export function installWorker(scope, load = url => import(url)) {
             phase = 'app-permission';
             await new Promise(resolve => {
                 permitImport = resolve;
-                scope.postMessage({ kind: 'startingApp' });
+                endpoint.postMessage({ kind: 'startingApp' });
             });
             if (phase === 'stopped') return;
             await initialize(message, load, () => phase === 'stopped');
@@ -135,15 +177,19 @@ export function installWorker(scope, load = url => import(url)) {
     }
 
     function onMessage({ data }) {
-        if (control(data, 'shutdown')) {
+        if (child && phase === 'waiting' && data?.kind === 'failure') {
+            child.reject(new Error(data.message));
+            stop();
+            endpoint.close();
+        } else if (control(data, 'shutdown')) {
             try {
                 callback?.({ type: 'shutdown' });
             } catch {
                 // The document has already begun unmounting.
             } finally {
                 stop();
-                scope.postMessage({ kind: 'stopped' });
-                scope.close?.();
+                endpoint.postMessage({ kind: 'stopped' });
+                endpoint.close?.();
             }
         } else if (control(data, 'startApp') && phase === 'app-permission') {
             phase = 'initializing';
@@ -166,9 +212,9 @@ export function installWorker(scope, load = url => import(url)) {
         fail(event.reason);
     }
 
-    scope.addEventListener('message', onMessage);
-    scope.addEventListener('messageerror', onMessageError);
-    scope.addEventListener('unhandledrejection', onRejection);
+    endpoint.addEventListener('message', onMessage);
+    endpoint.addEventListener('messageerror', onMessageError);
+    endpoint.addEventListener('unhandledrejection', onRejection);
 }
 
 if (typeof DedicatedWorkerGlobalScope === 'function' && globalThis instanceof DedicatedWorkerGlobalScope) {

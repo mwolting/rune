@@ -84,7 +84,7 @@ pub(super) struct PendingApp {
     pub(super) overlay_defaults: super::web_math::in_canvas::WebOverlayDefaults,
     #[cfg(debug_assertions)]
     pub(super) dev_state_key: Option<String>,
-    start: StartFn,
+    pub(super) start: StartFn,
 }
 
 

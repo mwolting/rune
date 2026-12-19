@@ -19,6 +19,7 @@ use crate::render::{
 pub(super) struct Renderer {
     cpu: Result<CpuSurface, &'static str>,
     gpu: GpuState,
+    fallback: Option<crate::app::OnGpuFallback>,
 }
 
 type InitResult = Result<Box<GpuSurface>, String>;
@@ -31,8 +32,14 @@ enum GpuState {
 }
 
 impl Renderer {
-    pub(super) fn new(cpu: OffscreenCanvas, gpu: OffscreenCanvas, cpu_only: bool) -> Self {
+    pub(super) fn new(
+        cpu: OffscreenCanvas,
+        gpu: OffscreenCanvas,
+        cpu_only: bool,
+        fallback: Option<crate::app::OnGpuFallback>,
+    ) -> Self {
         Self {
+            fallback,
             cpu: CpuSurface::new(cpu),
             gpu: if cpu_only {
                 GpuState::CpuOnly
@@ -77,7 +84,7 @@ impl Renderer {
                     GpuState::Ready(side)
                 }
                 Err(error) => {
-                    warn_gpu(&error);
+                    warn_gpu(&mut self.fallback, crate::GpuFallbackStage::Init, &error);
                     GpuState::CpuOnly
                 }
             };
@@ -93,7 +100,12 @@ impl Renderer {
                 Ok(GpuDraw::PaintCpu) => {}
                 Ok(GpuDraw::Rebuild) => return Ok(None),
                 Err(error) => {
-                    warn_gpu(&error);
+                    let stage = if side.gpu.is_lost() {
+                        crate::GpuFallbackStage::DeviceLost
+                    } else {
+                        crate::GpuFallbackStage::Shader
+                    };
+                    warn_gpu(&mut self.fallback, stage, &error);
                     let rt = app.rt_mut();
                     rt.set_outline_gliding(false);
                     draw::sync_rt_cpu(rt, Some(crate::RenderTier::SoftwareCpu));
@@ -477,6 +489,18 @@ async fn make_gpu(
     }))
 }
 
-fn warn_gpu(error: &str) {
+fn warn_gpu(
+    hook: &mut Option<crate::app::OnGpuFallback>,
+    stage: crate::GpuFallbackStage,
+    error: &str,
+) {
+    if let Some(hook) = hook {
+        hook(&crate::GpuFallback::new(stage, error));
+    }
+    let detail = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&detail, &"stage".into(), &stage.as_str().into());
+    let reason: String = error.chars().take(1024).collect();
+    let _ = js_sys::Reflect::set(&detail, &"reason".into(), &reason.into());
+    super::send("gpuFallback", detail.into());
     web_sys::console::warn_1(&format!("rune: worker canvas draws on the CPU ({error})").into());
 }

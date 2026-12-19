@@ -56,6 +56,9 @@ pub use web::{
     clipboard_read_primary_format, clipboard_write_formats, set_keep_alive,
 };
 
+#[cfg(target_arch = "wasm32")]
+#[doc(hidden)] pub use web::WebOps;
+
 /// Registers host-owned platform callbacks in `rune-transfer` once.
 #[doc(hidden)] pub fn ensure_host_hooks() {
     rune_host::app::ensure_host_hooks();
@@ -321,6 +324,8 @@ pub fn keep_alive() -> Option<Duration> {
     #[doc(hidden)] pub changed: Arc<AtomicBool>,
     /// Monotonic web clipboard write generation for superseding pending async image encodes.
     #[cfg(target_arch = "wasm32")]
+    web_ops: web::WebOps,
+    #[cfg(target_arch = "wasm32")]
     #[doc(hidden)] pub latest_write: std::rc::Rc<std::cell::Cell<u64>>,
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)] pub memory: Option<MemoryClipboard>,
@@ -345,6 +350,7 @@ impl Default for Client {
                 replies,
                 wake: Arc::new(|| {}),
                 changed: Arc::default(),
+                web_ops: web::WebOps::default(),
                 latest_write: std::rc::Rc::new(std::cell::Cell::new(0)),
                 #[cfg(any(test, feature = "test-hooks"))]
                 memory: None,

@@ -262,7 +262,7 @@ test('forwards scoped input, IME, clipboard, focus, visibility, color scheme and
     const handle = h.launch({ onGesture: event => gestures.push(event.type) });
     await handle.ready;
     const root = h.container.children[0];
-    const field = root.children.at(-1);
+    const field = root.children[2];
     const pointer = { clientX: 16, clientY: 28, pointerId: 7, pointerType: 'pen', isPrimary: true, button: 0, buttons: 1, pressure: 0.75 };
     root.emit('pointerdown', pointer);
     root.emit('pointerup', { ...pointer, buttons: 0, isTrusted: false });
@@ -290,7 +290,7 @@ test('forwards scoped input, IME, clipboard, focus, visibility, color scheme and
     root.emit('copy', { target: field });
     root.emit('cut', { target: field });
     root.emit('keyup', { target: field, key: 'v', code: 'KeyV' });
-    context.send('clipboard', 'copied');
+
 
     h.document.visibilityState = 'hidden';
     h.document.emit('visibilitychange');
@@ -303,7 +303,7 @@ test('forwards scoped input, IME, clipboard, focus, visibility, color scheme and
     h.sizes[0].callback();
     h.window.emit('blur');
     await flush();
-    assert.deepEqual(events.map(event => event.type), [
+    assert.deepEqual(events.map(event => event.type === 'richClipboard' ? event.value.kind : event.type), [
         'focus', 'pointerdown', 'pointerup', 'wheel', 'keydown', 'input',
         'compositionstart', 'compositionupdate', 'compositionend', 'keydown',
         'paste', 'copy', 'cut', 'keyup', 'visibility', 'colorScheme', 'resize', 'focus',
@@ -316,7 +316,8 @@ test('forwards scoped input, IME, clipboard, focus, visibility, color scheme and
     assert.equal(events[4].textInput, true);
     assert.deepEqual(events[8], { type: 'compositionend', text: '仮' });
     assert.deepEqual(events[16], { type: 'resize', width: 640, height: 200, scale: 2 });
-    assert.deepEqual(h.writes, ['copied']);
+    assert.equal(events[10].value.html, 'pasted');
+    assert.equal(events[10].value.text, 'pasted');
     assert.equal(context.cpu.width, 302);
     handle.shutdown();
     await flush();
@@ -475,4 +476,133 @@ test('rejects invalid startup data before creating a worker or mounting DOM', ()
     }
     assert.equal(h.container.children.length, 0);
     assert.equal(h.workers.length, 0);
+});
+
+test('island ports isolate input and restore the target without importing a second app', async () => {
+    // Preserve the fake OffscreenCanvas prototype across the simulated transfer.
+    class Port extends Target {
+        start() {}
+        close() { this.closed = true; }
+        postMessage(data) {
+            queueMicrotask(() => { if (!this.peer.closed) this.peer.emit('message', {data}); });
+        }
+    }
+    const primary = [];
+    let context;
+    let starts = 0;
+    const h = harness({load: async (_, host) => ({default() {
+        starts++;
+        context = host;
+        context.event = event => primary.push(event.type);
+        context.send('ready', null);
+    }})});
+    h.window.MessagePort = Port;
+    h.scope.MessageChannel = class {
+        constructor() {
+            this.port1 = new Port();
+            this.port2 = new Port();
+            this.port1.peer = this.port2;
+            this.port2.peer = this.port1;
+        }
+    };
+    const original = h.document.createElement('canvas');
+    original.attributes = [];
+    original.isConnected = true;
+    let target = original;
+    function replace(next) {
+        target = next;
+        next.replaceWith = replace;
+    }
+    original.replaceWith = replace;
+    h.document.getElementById = id => id === 'pane' ? target : null;
+    const session = h.launch();
+    await session.ready;
+    await assert.rejects(context.mountIsland('absent'), /connected canvas/);
+    for (let n = 0; n < 2; n++) {
+        const child = await context.mountIsland('pane');
+        await assert.rejects(context.mountIsland('pane'), /already mounted/);
+        const events = [];
+        child.event = event => events.push(event.type);
+        child.send('ready', null);
+        const root = target.children[0];
+        root.emit('keydown', {key: 'a', code: 'KeyA'});
+        child.send('cursor', 'grab');
+        await flush();
+        assert.equal(root.style.cursor, 'grab');
+        assert.deepEqual(events, ['keydown']);
+        assert.deepEqual(primary, []);
+        child.detach();
+        await flush();
+        assert.deepEqual(events, ['keydown', 'shutdown']);
+        assert.equal(target, original);
+        assert.equal(root.listenerCount(), 0);
+    }
+    assert.equal(starts, 1);
+    assert.equal(h.workers.length, 1);
+    session.shutdown();
+});
+
+test('browser preferences and commands stay scoped to the mounted surface', async () => {
+    const events = [];
+    let context;
+    const h = harness({load: async (_, host) => ({default() {
+        context = host;
+        context.event = event => events.push(event.value);
+        context.send('ready', null);
+    }})});
+    const session = h.launch();
+    await session.ready;
+    assert.equal(context.href, h.document.baseURI);
+    assert.equal(context.reduced, false);
+    const media = h.queries.get('(prefers-reduced-motion: reduce)');
+    media.matches = true;
+    media.emit('change');
+    h.window.emit('offline');
+    context.send('browser', {kind: 'title', title: 'Edited'});
+    context.send('browser', {kind: 'confirm', active: true});
+    await flush();
+    assert.equal(h.document.title, 'Edited');
+    assert.equal(events[0].reduced, true);
+    assert.equal(events[1].kind, 'network');
+    assert.equal(h.window.emit('beforeunload').defaultPrevented, true);
+    session.shutdown();
+    assert.equal(h.window.emit('beforeunload').defaultPrevented, false);
+    assert.equal(media.listenerCount(), 0);
+});
+
+test('caret and bounded edit mirror preserve backward selection and hide secure values', async () => {
+    const events = [];
+    let context;
+    const h = harness({load: async (_, host) => ({default() {
+        context = host;
+        context.event = event => events.push(event);
+        context.send('ready', null);
+    }})});
+    const session = h.launch();
+    await session.ready;
+    const field = h.container.children[0].children[2];
+    field.setSelectionRange = (selectionStart, selectionEnd, selectionDirection) => {
+        Object.assign(field, {selectionStart, selectionEnd, selectionDirection});
+        field.emit('select');
+    };
+    const mirror = {revision: 10, text: 'a\r\nb', anchor: 4, focus: 1, mode: 'text',
+        autocomplete: 'off', secure: false, reset: false};
+    context.send('caret', {x: 40, y: 80, w: 0, h: 14});
+    context.send('mirror', mirror);
+    context.send('textInput', true);
+    await flush();
+    assert.equal(field.style.top, '80px');
+    assert.equal(field.style.width, '1px');
+    assert.equal(field.value, 'a\nb');
+    assert.equal(field.selectionDirection, 'backward');
+    assert.equal(field.selectionEnd, 3);
+    field.setSelectionRange(2, 2, 'forward');
+    await flush();
+    assert.deepEqual(events, [{type: 'selection', revision: 10, anchor: 3, focus: 3}]);
+    assert.equal(context.send('mirror', {...mirror, secure: true}), false);
+    assert.equal(context.send('mirror', {...mirror, secure: true, text: '', anchor: 0, focus: 0}), true);
+    await flush();
+    assert.equal(field.value, '');
+    assert.equal(field.spellcheck, false);
+    session.shutdown();
 });

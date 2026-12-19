@@ -13,6 +13,7 @@ use super::{get, send};
 use crate::el::PointerTelemetry;
 use crate::input::host_events;
 use crate::input::key_table::{key_from_dom, physical_key_from_dom};
+use crate::runtime::web_ext::*;
 use crate::{
     Cursor, GesturePhase, Ime, Key, KeyEvent, Mods, PointerButton, PointerKind, PointerMetrics,
 };
@@ -33,6 +34,10 @@ pub(super) struct Input {
     cursor: Option<Cursor>,
     cursor_images: Option<WebCursorCache>,
     text_input: Option<bool>,
+    mirror: crate::runtime::web_runtime::Mirror,
+    revision: u32,
+    caret: Option<[f32; 4]>,
+    clipboard: super::clipboard::Clipboard,
 }
 
 impl Input {
@@ -46,6 +51,19 @@ impl Input {
                 if get(&event, "pointerType").as_string().as_deref() != Some("touch") {
                     app.rt_mut().observe_pointer_leave();
                 }
+            }
+            Some("selection")
+                if get(&event, "revision").as_f64() == Some(self.revision as f64)
+                    && self.composition == Composition::Idle
+                    && !self.mirror.secure =>
+            {
+                let anchor = get(&event, "anchor").as_f64().unwrap_or_default() as u32;
+                let focus = get(&event, "focus").as_f64().unwrap_or_default() as u32;
+                let selection = rune_json::json!({
+                    "kind": "selection", "key": self.mirror.key.as_str(), "base": self.mirror.base,
+                    "expected": self.mirror.text.as_str(), "anchor": anchor, "focus": focus
+                });
+                app.web_edit(&selection, &mut self.mirror);
             }
             Some("wheel") => self.wheel(app, &event),
             Some(kind @ ("keydown" | "keyup")) => self.key(app, &event, kind == "keydown"),
@@ -64,18 +82,26 @@ impl Input {
                     self.visibility(app, visible);
                 }
             }
-            Some("paste") => {
-                if let Some(text) = get(&event, "text").as_string().filter(|s| !s.is_empty()) {
-                    app.rt_mut().paste(text);
-                }
-            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn clipboard_event(&mut self, app: &mut dyn WebApp, value: JsValue) {
+        match get(&value, "kind").as_string().as_deref() {
+            Some("paste") => self.clipboard.paste(app.rt_mut(), &value),
             Some(kind @ ("copy" | "cut")) => {
+                let secure = app.rt().focused_ime_is_secure();
+                self.clipboard.copy(&value, secure);
+                if secure {
+                    return;
+                }
                 let mac = app.rt().key_platform().mac();
                 app.rt_mut().key(KeyEvent {
                     key: Key::Command(if kind == "cut" { 'x' } else { 'c' }),
                     mods: crate::input::key_table::web_mods(false, !mac, false, mac),
                 });
             }
+            Some("result") => self.clipboard.reply(&value),
             _ => {}
         }
     }
@@ -333,12 +359,59 @@ impl Input {
             send("cursor", css);
         }
 
-        let text_input = rt.live_visible() && rt.web_has_text_proxy_focus();
+        let dismiss = rt.take_keyboard_dismiss_request();
+        let text_input = !dismiss && rt.live_visible() && rt.web_has_text_proxy_focus();
+        let (reset, caret) = host_events::ime_sync_state(rt);
+        if !text_input {
+            self.caret = None;
+            self.mirror = Default::default();
+        } else {
+            if self.caret != caret {
+                self.caret = caret;
+                if let Some([x, y, w, h]) = caret {
+                    let rect = js_sys::Object::new();
+                    for (key, n) in [("x", x), ("y", y), ("w", w), ("h", h)] {
+                        let _ = js_sys::Reflect::set(&rect, &key.into(), &n.into());
+                    }
+                    send("caret", rect.into());
+                }
+            }
+            if self.composition == Composition::Idle || reset {
+                let step = rt.web_context_step(&mut self.mirror, reset);
+                if step.sync_mirror || step.cancel_ime || self.text_input != Some(true) {
+                    if step.cancel_ime {
+                        self.composition = Composition::Idle;
+                    }
+                    self.revision = self.revision.wrapping_add(1);
+                    let m = &self.mirror;
+                    let packet = js_sys::Object::new();
+                    for (key, value) in [
+                        ("revision", self.revision.into()),
+                        (
+                            "text",
+                            JsValue::from_str(if m.secure { "" } else { &m.text }),
+                        ),
+                        ("anchor", m.anchor.into()),
+                        ("focus", m.focus.into()),
+                        ("secure", m.secure.into()),
+                        ("reset", step.cancel_ime.into()),
+                        ("mode", m.input_mode.as_html().into()),
+                        (
+                            "autocomplete",
+                            m.autofill.map_or("off", crate::Autofill::as_html).into(),
+                        ),
+                    ] {
+                        let _ = js_sys::Reflect::set(&packet, &key.into(), &value);
+                    }
+                    send("mirror", packet.into());
+                }
+            }
+        }
         if self.text_input != Some(text_input) {
             self.text_input = Some(text_input);
             send("textInput", JsValue::from_bool(text_input));
         }
-        sync_clipboard(rt);
+        self.clipboard.flush(rt);
     }
 }
 
@@ -398,44 +471,5 @@ fn telemetry(event: &JsValue, kind: PointerKind, zoom: f32) -> PointerTelemetry 
         kind,
         id,
         metrics: Some(metrics),
-    }
-}
-
-fn sync_clipboard(rt: &mut crate::runtime::RuntimeCore) {
-    use crate::clipboard::{CopyImageError, SecretState};
-
-    if rt.has_memory_clipboard() {
-        crate::clipboard::flush_memory(rt);
-        return;
-    }
-    if let Some(copy) = rt.copy_request.take() {
-        if copy.is_secret() {
-            if let Some(slot) = copy.slot() {
-                slot.set(SecretState::Failed(
-                    "secret clipboard writes are unsupported on web".into(),
-                ));
-            }
-        } else {
-            let text = copy.content().text();
-            if !text.is_empty() || (!copy.has_pending_image() && !copy.content().is_rich()) {
-                send("clipboard", text.into());
-            }
-            if let Some(id) = copy.copy_image_id() {
-                rt.copy_image_result(
-                    id,
-                    Err(CopyImageError::Failed(
-                        "worker clipboard supports plain text".into(),
-                    )),
-                );
-            }
-        }
-    }
-    // The host sends plaintext paste events and has no async clipboard read channel.
-    let pending = rt.take_clipboard_requests();
-    for paste in pending.pastes {
-        rt.paste_result_queued(paste.id, None);
-    }
-    for read in pending.reads {
-        rt.complete_clipboard_read_empty(read.id);
     }
 }
