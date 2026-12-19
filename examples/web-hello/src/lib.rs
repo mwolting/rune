@@ -31,6 +31,8 @@ mod textbox_mirror_proof;
 struct State {
     messages: Vec<String>,
     draft: TextEdit,
+    #[cfg(target_arch = "wasm32")]
+    pulse: Option<u32>,
 }
 
 impl Default for State {
@@ -38,6 +40,8 @@ impl Default for State {
         Self {
             messages: (1..=24).map(|n| format!("Message {n}: Hello from Rune." )).collect(),
             draft: TextEdit::new(""),
+            #[cfg(target_arch = "wasm32")]
+            pulse: None,
         }
     }
 }
@@ -69,21 +73,43 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         .child(text("Copy last").font(type_::LABEL).color(t.text_secondary)).on_press(|s: &mut State, tx: &mut Tx| {
             if let Some(message) = s.messages.last() { tx.copy(message.clone()); }
         });
+    #[cfg(target_arch = "wasm32")]
+    if stress_demo() {
+        messages = messages.child(text("Drag or scroll to test input latency"));
+    }
     let title = text("Messages").font(type_::TITLE).color(t.text).grow(1.0);
     #[cfg(target_arch = "wasm32")]
     let title = title.on_press(|_: &mut State| { rune::web::open_url("https://www.rust-lang.org/").ok(); });
-    col().w_full().h_full().pt(16.0 + top).pr(16.0 + right).pb(16.0 + bottom).pl(16.0 + left).gap(8.0).fill(t.bg)
+    let body = col().w_full().h_full().pt(16.0 + top).pr(16.0 + right).pb(16.0 + bottom).pl(16.0 + left).gap(8.0).fill(t.bg)
         .child(row().key("header").role("toolbar").label("Conversation actions").w_full().center_y().child(title).child(copy))
         .child(col().key("messages").w_full().grow(1.0).shrink()
             .scroll(ScrollSpec { stick_bottom: true }).scroll_edge_fade(16.0).child(messages))
-        .child(row().w_full().gap(8.0).child(composer).child(send_button))
+        .child(row().w_full().gap(8.0).child(composer).child(send_button));
+    #[cfg(target_arch = "wasm32")]
+    if stress_demo() {
+        return body.child(row().gap(12.).h(44.)
+            .child(text("Stall Rune 250 ms").padding(8.).fill(t.card).on_press(|_: &mut State| stall()))
+            .child(text(if state.pulse.is_some() {"Pause"} else {"Animate"}).padding(8.).fill(t.card)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.pulse = if s.pulse.is_some() {None} else {Some(0)};
+                    tx.wake_after(std::time::Duration::ZERO);
+                }))
+            .child(el().w(8. + state.pulse.unwrap_or(0) as f32).h(20.).fill(t.text)));
+    }
+    body
 }
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen(inline_js = "
+export function stressDemo() { return !!globalThis.runeStress; }
+export function stall() {
+    const until = performance.now() + 250;
+    while (performance.now() < until) {}
+}
 export function recordFrameDrawn(messages, elements) {
-    const prev = window.__runeFramesDrawn;
-    window.__runeFramesDrawn = {
+    globalThis.runeStress?.();
+    const prev = globalThis.__runeFramesDrawn;
+    globalThis.__runeFramesDrawn = {
         count: (prev ? prev.count : 0) + 1,
         messages,
         elements,
@@ -91,12 +117,29 @@ export function recordFrameDrawn(messages, elements) {
 }
 ")]
 extern "C" {
+    #[wasm_bindgen(js_name = stressDemo)]
+    fn stress_demo() -> bool;
+    fn stall();
     #[wasm_bindgen(js_name = recordFrameDrawn)]
     fn record_frame_drawn(messages: usize, elements: usize);
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]
 pub fn start() {
+    #[cfg(target_arch = "wasm32")]
+    if stress_demo() {
+        let mut spec = AppSpec::new("Messages", (600., 760.), State::default, view);
+        spec.poll = Some(|state, _, tx| {
+            let Some(pulse) = &mut state.pulse else { return false };
+            *pulse = (*pulse + 2) % 120;
+            tx.wake_after(std::time::Duration::from_millis(1));
+            true
+        });
+        rune::App::new(spec).canvas_id("rune").on_frame_drawn(|rt| {
+            record_frame_drawn(rt.state.messages.len(), rt.elements().len());
+        }).run();
+        return;
+    }
     #[cfg(target_arch = "wasm32")]
     if a11y_proof::enabled() { a11y_proof::run(); return; }
     #[cfg(target_arch = "wasm32")]

@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rune · Worker isolation</title>
+<style>
+  body { margin: 0; background: #10141c; color: #e3ecff; font: 16px system-ui }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 320px; height: 100dvh }
+  section { min-height: 0; position: relative }
+  canvas { width: 100%; height: 100%; display: block; touch-action: none }
+  aside { padding: 22px; overflow: auto }
+  button, a { color: #91e4cd; background: transparent; padding: 6px; border: 0; font: inherit; cursor: pointer }
+  button { border: 1px solid; border-radius: 6px; margin: 4px }
+  pre { font-size: 13px; white-space: pre-wrap }
+  #beat { height: 4px; background: #91e4cd; transform-origin: left }
+  @media(max-width: 760px) { main { grid-template-columns: 1fr; grid-template-rows: 65% 35% } }
+</style>
+<main>
+  <section></section>
+  <aside>
+    <h2>Rune isolation</h2>
+    <nav><a href="?mode=worker">Worker</a><a href="?mode=main">Main</a><a href="?mode=auto">Auto</a></nav>
+    <p id="status">Starting…</p>
+    <div id="beat"></div>
+    <pre id="stats"></pre>
+    <p>Press “Stall Rune” in the chat and watch the green heartbeat.</p>
+    <p>Start “Animate” in the chat, then stall the page.</p>
+    <button id="stall">Stall page 250 ms</button>
+    <button id="restart">Recreate</button>
+    <p>Counts measure Rune frame production. Browser presentation may lag.</p>
+  </aside>
+</main>
+<script type="module" src="./demo.mjs"></script>

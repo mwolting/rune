@@ -1,0 +1,442 @@
+//! Dispatches the page's input messages into the worker-owned runtime.
+
+use rune_window::dpi::PhysicalPosition;
+use rune_window::event::{DeviceId, MouseScrollDelta, Touch, TouchPhase};
+use rune_window::keyboard::ModifiersState;
+use wasm_bindgen::JsValue;
+
+use super::super::{
+    app::{WebApp, WebAppExt as _},
+    platform,
+};
+use super::{get, send};
+use crate::el::PointerTelemetry;
+use crate::input::host_events;
+use crate::input::key_table::{key_from_dom, physical_key_from_dom};
+use crate::{
+    Cursor, GesturePhase, Ime, Key, KeyEvent, Mods, PointerButton, PointerKind, PointerMetrics,
+};
+use rune_host::input::cursor::{os, web::WebCursorCache};
+
+#[derive(Default, PartialEq, Eq)]
+enum Composition {
+    #[default]
+    Idle,
+    Active,
+}
+
+#[derive(Default)]
+pub(super) struct Input {
+    mods: ModifiersState,
+    control_click: bool,
+    composition: Composition,
+    cursor: Option<Cursor>,
+    cursor_images: Option<WebCursorCache>,
+    text_input: Option<bool>,
+}
+
+impl Input {
+    pub(super) fn event(&mut self, app: &mut dyn WebApp, event: JsValue) {
+        match get(&event, "type").as_string().as_deref() {
+            Some("pointermove") => self.pointer(app, &event, TouchPhase::Moved),
+            Some("pointerdown") => self.pointer(app, &event, TouchPhase::Started),
+            Some("pointerup") => self.pointer(app, &event, TouchPhase::Ended),
+            Some("pointercancel") => self.pointer(app, &event, TouchPhase::Cancelled),
+            Some("pointerleave") => {
+                if get(&event, "pointerType").as_string().as_deref() != Some("touch") {
+                    app.rt_mut().observe_pointer_leave();
+                }
+            }
+            Some("wheel") => self.wheel(app, &event),
+            Some(kind @ ("keydown" | "keyup")) => self.key(app, &event, kind == "keydown"),
+            Some(
+                kind @ ("compositionstart" | "compositionupdate" | "compositionend" | "input"),
+            ) => {
+                self.text(app, &event, kind);
+            }
+            Some("focus") => {
+                if let Some(focused) = get(&event, "focused").as_bool() {
+                    self.focus(app, focused);
+                }
+            }
+            Some("visibility") => {
+                if let Some(visible) = get(&event, "visible").as_bool() {
+                    self.visibility(app, visible);
+                }
+            }
+            Some("paste") => {
+                if let Some(text) = get(&event, "text").as_string().filter(|s| !s.is_empty()) {
+                    app.rt_mut().paste(text);
+                }
+            }
+            Some(kind @ ("copy" | "cut")) => {
+                let mac = app.rt().key_platform().mac();
+                app.rt_mut().key(KeyEvent {
+                    key: Key::Command(if kind == "cut" { 'x' } else { 'c' }),
+                    mods: crate::input::key_table::web_mods(false, !mac, false, mac),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn modifiers(&mut self, app: &mut dyn WebApp, event: &JsValue) -> Mods {
+        let next = host_events::modifiers_from_flags(
+            flag(event, "shiftKey"),
+            flag(event, "ctrlKey"),
+            flag(event, "altKey"),
+            flag(event, "metaKey"),
+        );
+        app.sync_modifiers(&mut self.mods, next);
+        crate::window::map_mods(self.mods)
+    }
+
+    fn pointer(&mut self, app: &mut dyn WebApp, event: &JsValue, phase: TouchPhase) {
+        let mods = self.modifiers(app, event);
+        let kind = match get(event, "pointerType").as_string().as_deref() {
+            Some("touch") => PointerKind::Touch,
+            Some("pen") => PointerKind::Pen,
+            _ => PointerKind::Mouse,
+        };
+        if phase == TouchPhase::Cancelled && kind != PointerKind::Touch {
+            host_events::pointer_cancel(app.rt_mut(), &mut self.control_click, false);
+            return;
+        }
+        let Some((x, y)) = point(event) else { return };
+        let telemetry = telemetry(event, kind, app.rt().zoom());
+        if kind == PointerKind::Touch {
+            let scale = f64::from(app.rt().window_scale());
+            let touch = Touch {
+                device_id: DeviceId::dummy(),
+                phase,
+                location: PhysicalPosition::new(f64::from(x) * scale, f64::from(y) * scale),
+                force: None,
+                id: telemetry.id,
+            };
+            app.touch_at_with(&touch, app.rt().input_clock(), Some(telemetry));
+            return;
+        }
+
+        let prev = app.rt_mut().replace_pointer_telemetry(Some(telemetry));
+        if phase == TouchPhase::Moved {
+            app.with_driver(&mut |rt, driver| {
+                rt.observe_window_pointer(driver, x, y);
+            });
+        } else if let Some(button) = pointer_button(event) {
+            let pressed = phase == TouchPhase::Started;
+            if let Some((x, y)) = app.map_window_point(x, y) {
+                let input = host_events::MouseButtonInput {
+                    x,
+                    y,
+                    button,
+                    pressed,
+                    mods,
+                    ctrl_click_is_secondary: app.rt().key_platform().mac(),
+                    queue_mods_on_primary_down: true,
+                };
+                app.mouse_button(input, &mut self.control_click);
+            } else if !pressed {
+                let secondary =
+                    button == PointerButton::Primary && std::mem::take(&mut self.control_click);
+                app.release_off_plane(if secondary {
+                    PointerButton::Secondary
+                } else {
+                    button
+                });
+            }
+        }
+        app.rt_mut().replace_pointer_telemetry(prev);
+    }
+
+    fn wheel(&mut self, app: &mut dyn WebApp, event: &JsValue) {
+        let mods = self.modifiers(app, event);
+        let (Some((x, y)), Some(dx), Some(dy)) = (
+            point(event),
+            number(event, "deltaX"),
+            number(event, "deltaY"),
+        ) else {
+            return;
+        };
+        // The DOM reports scroll direction. Rune reports the direction content moves.
+        let (dx, dy) = (-dx, -dy);
+        let mode = number(event, "deltaMode").unwrap_or(0.0);
+        app.with_driver(&mut |rt, driver| {
+            let Some((vx, vy)) = rt.map_window_point(driver, x, y) else {
+                return;
+            };
+            rt.observe_pointer(driver, vx, vy);
+            let mac = rt.key_platform().mac();
+            let input = if mode == 2.0 {
+                host_events::wheel_page_input(rt, dx, dy, mods, !mac && mods.shift && !mods.ctrl)
+            } else {
+                let delta = if mode == 1.0 {
+                    MouseScrollDelta::LineDelta(dx, dy)
+                } else {
+                    MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+                        f64::from(dx),
+                        f64::from(dy),
+                    ))
+                };
+                host_events::web_mouse_wheel_input(
+                    delta,
+                    GesturePhase::Moved,
+                    1.0,
+                    mods,
+                    mac,
+                    rt.wheel_line().unwrap_or(crate::runtime::LINE_POINTS),
+                )
+            };
+            host_events::web_wheel(rt, input, false, false);
+        });
+    }
+
+    fn key(&mut self, app: &mut dyn WebApp, event: &JsValue, pressed: bool) {
+        let mods = self.modifiers(app, event);
+        let name = get(event, "key").as_string().unwrap_or_default();
+        let physical = get(event, "code")
+            .as_string()
+            .as_deref()
+            .and_then(physical_key_from_dom);
+        let text_proxy = flag(event, "textInput");
+        let composing = flag(event, "isComposing") || self.composition == Composition::Active;
+        let base = crate::window::web_key_base_str(&name, mods);
+        let logical = (!composing)
+            .then(|| {
+                let key = match key_from_dom(&name)? {
+                    Key::Text(ref text) if mods.cmd && text != " " => {
+                        let ch = text.chars().next()?;
+                        let ch = if ch.is_ascii() {
+                            ch
+                        } else {
+                            physical.and_then(crate::shortcuts::us_char).unwrap_or(ch)
+                        };
+                        Key::Command(ch.to_ascii_lowercase())
+                    }
+                    Key::Text(_) if text_proxy && !mods.cmd => return None,
+                    key => key,
+                };
+                let ev = KeyEvent { key, mods };
+                // Native clipboard events own these shortcuts. Keep observing the physical key.
+                (!matches!(
+                    ev.edit_command_on(app.rt().key_platform()),
+                    Some('c' | 'v' | 'x')
+                ))
+                .then_some(ev)
+            })
+            .flatten();
+        let repeat = flag(event, "repeat");
+        let mut input = Some(host_events::KeyInput {
+            physical,
+            logical,
+            base,
+            mods,
+            pressed,
+            repeat,
+            unhandled: None,
+            text: None,
+            consumed_mods: Mods::default(),
+        });
+        app.with_driver(&mut |rt, driver| {
+            if let Some(input) = input.take() {
+                host_events::keyboard_core(rt, driver, input);
+            }
+        });
+    }
+
+    fn text(&mut self, app: &mut dyn WebApp, event: &JsValue, kind: &str) {
+        let rt = app.rt_mut();
+        let text = || get(event, "text").as_string().unwrap_or_default();
+        match kind {
+            "compositionstart" => self.composition = Composition::Active,
+            "compositionupdate" if self.composition == Composition::Active => {
+                if !rt.focused_ime_is_secure() {
+                    let text = text();
+                    let end = text.len();
+                    let caret = (end != 0).then_some((end, end));
+                    rt.ime(Ime::Preedit(text, caret, Vec::new()));
+                }
+            }
+            "compositionend" if self.composition == Composition::Active => {
+                self.composition = Composition::Idle;
+                let text = text();
+                if text.is_empty() {
+                    rt.ime(Ime::Preedit(text, None, Vec::new()));
+                } else if rt.focused_ime_is_secure() {
+                    rt.key(KeyEvent {
+                        key: Key::Text(text),
+                        mods: Mods::default(),
+                    });
+                } else {
+                    rt.ime(Ime::Commit(text));
+                }
+            }
+            "input" if self.composition == Composition::Idle => {
+                let text = text();
+                if !text.is_empty() {
+                    if rt.web_has_app_ime() {
+                        rt.ime(Ime::Commit(text));
+                    } else {
+                        rt.key(KeyEvent {
+                            key: Key::Text(text),
+                            mods: Mods::default(),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn focus(&mut self, app: &mut dyn WebApp, focused: bool) {
+        app.set_window_focus(focused);
+        if !focused {
+            self.mods = ModifiersState::empty();
+            self.control_click = false;
+            self.composition = Composition::Idle;
+            app.rt_mut()
+                .set_key_modifier_state(crate::KeyModifierState::default());
+        }
+    }
+
+    fn visibility(&mut self, app: &mut dyn WebApp, visible: bool) {
+        app.with_driver(&mut |rt, driver| {
+            let changed = rt.live_visible() != visible;
+            rt.set_live_visible(driver, visible);
+            if changed {
+                if visible {
+                    rt.settle_reveal();
+                } else {
+                    self.composition = Composition::Idle;
+                    host_events::hide_reset(rt, &mut self.mods, &mut self.control_click);
+                }
+            }
+        });
+    }
+
+    pub(super) fn sync(&mut self, app: &mut dyn WebApp) {
+        let rt = app.rt_mut();
+        let cursor = if rt.pointer().is_some() && !rt.pointer_left() {
+            rt.cursor()
+        } else {
+            Cursor::Default
+        };
+        if self.cursor != Some(cursor) {
+            self.cursor = Some(cursor);
+            let css = match cursor {
+                Cursor::Hidden => JsValue::from_str("none"),
+                Cursor::Image(image) => {
+                    let (css, _) = self
+                        .cursor_images
+                        .get_or_insert_with(WebCursorCache::new)
+                        .get(image, platform::object_url, platform::revoke_url);
+                    JsValue::from_str(css.as_deref().unwrap_or("default"))
+                }
+                cursor => JsValue::from_str(os::icon(cursor).name()),
+            };
+            send("cursor", css);
+        }
+
+        let text_input = rt.live_visible() && rt.web_has_text_proxy_focus();
+        if self.text_input != Some(text_input) {
+            self.text_input = Some(text_input);
+            send("textInput", JsValue::from_bool(text_input));
+        }
+        sync_clipboard(rt);
+    }
+}
+
+fn flag(event: &JsValue, key: &str) -> bool {
+    get(event, key).as_bool().unwrap_or(false)
+}
+
+fn number(event: &JsValue, key: &str) -> Option<f32> {
+    get(event, key)
+        .as_f64()
+        .map(|n| n as f32)
+        .filter(|n| n.is_finite())
+}
+
+fn point(event: &JsValue) -> Option<(f32, f32)> {
+    Some((number(event, "x")?, number(event, "y")?))
+}
+
+fn pointer_button(event: &JsValue) -> Option<PointerButton> {
+    let button = get(event, "button").as_f64()?;
+    if button < 0.0 || button > f64::from(u16::MAX) || button.fract() != 0.0 {
+        return None;
+    }
+    Some(match button as u16 {
+        0 => PointerButton::Primary,
+        1 => PointerButton::Middle,
+        2 => PointerButton::Secondary,
+        3 => PointerButton::Back,
+        4 => PointerButton::Forward,
+        button => PointerButton::Other(button),
+    })
+}
+
+fn telemetry(event: &JsValue, kind: PointerKind, zoom: f32) -> PointerTelemetry {
+    let id = get(event, "pointerId").as_f64().unwrap_or_default() as i32 as u32 as u64;
+    if kind == PointerKind::Mouse {
+        return PointerTelemetry::mouse_with_id(id);
+    }
+    let axis = |key| number(event, key).unwrap_or_default();
+    let mut metrics = PointerMetrics::new()
+        .with_pressure(axis("pressure"))
+        .with_tilt(axis("tiltX"), axis("tiltY"))
+        .with_twist(axis("twist"))
+        .with_tangential_pressure(axis("tangentialPressure"));
+    if let (Some(w), Some(h)) = (number(event, "width"), number(event, "height")) {
+        metrics = metrics.with_contact_size(w, h).div_contact_size(zoom);
+    }
+    if kind == PointerKind::Pen {
+        let buttons = axis("buttons") as u16;
+        metrics = metrics
+            .with_eraser(buttons & 32 != 0)
+            .with_barrel(buttons & 2 != 0);
+    }
+    PointerTelemetry {
+        kind,
+        id,
+        metrics: Some(metrics),
+    }
+}
+
+fn sync_clipboard(rt: &mut crate::runtime::RuntimeCore) {
+    use crate::clipboard::{CopyImageError, SecretState};
+
+    if rt.has_memory_clipboard() {
+        crate::clipboard::flush_memory(rt);
+        return;
+    }
+    if let Some(copy) = rt.copy_request.take() {
+        if copy.is_secret() {
+            if let Some(slot) = copy.slot() {
+                slot.set(SecretState::Failed(
+                    "secret clipboard writes are unsupported on web".into(),
+                ));
+            }
+        } else {
+            let text = copy.content().text();
+            if !text.is_empty() || (!copy.has_pending_image() && !copy.content().is_rich()) {
+                send("clipboard", text.into());
+            }
+            if let Some(id) = copy.copy_image_id() {
+                rt.copy_image_result(
+                    id,
+                    Err(CopyImageError::Failed(
+                        "worker clipboard supports plain text".into(),
+                    )),
+                );
+            }
+        }
+    }
+    // The host sends plaintext paste events and has no async clipboard read channel.
+    let pending = rt.take_clipboard_requests();
+    for paste in pending.pastes {
+        rt.paste_result_queued(paste.id, None);
+    }
+    for read in pending.reads {
+        rt.complete_clipboard_read_empty(read.id);
+    }
+}

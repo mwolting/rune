@@ -1,0 +1,1 @@
+- Rune's dedicated web worker renderer paints into a CPU OffscreenCanvas during startup, then switches to WebGPU after a validated frame completes. CPU-only apps and workers that lose WebGPU render through the CPU canvas.

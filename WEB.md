@@ -7,7 +7,10 @@ unavailable; a full-window page shows a CPU canvas first (see
 (`#7654`, `#7994`); the optional JS-only WebGL2 `texSubImage2D` path in `cpu_canvas_gl.js` is only
 a dirty-rect uploader for CPU-rendered frames, not a GPU renderer. It uses the same Rust
 views, layout, glyph atlas and shaders as native. GPU initialization is asynchronous; the
-runtime stays on the browser's main thread and requests frames only while work is pending.
+default runtime stays on the browser's main thread and requests frames only while work is pending.
+
+For a dedicated worker with its own WASM instance, see the [worker host API](docs/worker-host.md)
+and the [two-mode isolation demo](examples/web-hello/worker/README.md).
 
 ## Build the example
 
