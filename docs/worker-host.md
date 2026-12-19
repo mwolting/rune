@@ -30,12 +30,6 @@ port1.close();
 A pre-start module runs in the worker and can use
 `globalThis.__runeWorker.ports.telemetry.postMessage(data)` at module scope.
 
-For applications that expose both document and worker entry points,
-`launchRune({ mode, main, ...options })` from `worker/launch.mjs` wraps this API.
-`mode: 'worker'` always attempts the worker, `mode: 'main'` invokes
-`main({ container })` directly, and `mode: 'auto'` uses `main` as the pre-app
-fallback. The readiness result in direct main mode is `'main'`.
-
 ## Launch options
 
 | Option | Contract |
@@ -126,8 +120,8 @@ UTF-16 code units of text. Adjacent queued moves for the same pointer with the
 same buttons, resizes, and updates to the same composition may be replaced by
 their latest value. Input text and clipboard strings are limited to 65,536 code
 units, cursor strings to 512, and error messages to 2,048. The protocol stops the
-host on overflow or malformed packets. App-owned
-MessagePorts follow the app's own protocol and flow control.
+host on overflow or malformed packets. App-owned MessagePorts follow the app's
+own protocol and flow control.
 
 Run the device-free lifecycle tests with
 `node --test crates/rune/src/platform/web/worker/host.test.mjs`.
