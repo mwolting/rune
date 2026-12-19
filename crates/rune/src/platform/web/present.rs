@@ -367,19 +367,7 @@ impl Running {
     /// Earliest pending wake deadline in seconds since `rt.wall_start`, merging runtime timers,
     /// in-canvas subwindows, and `InlinePresenter` motion/momentum ticks.
     pub(super) fn merged_wake_deadline(&self) -> Option<f64> {
-        let rt = self.app.rt();
-        let present_deadline = rt.retained_present_wake_deadline().and_then(|due| {
-            let start = rt.wall_start?;
-            Some(due.saturating_duration_since(start).as_secs_f64())
-        });
-        [
-            rt.wake_deadline(),
-            self.in_canvas.earliest_deadline(),
-            present_deadline,
-        ]
-        .into_iter()
-        .flatten()
-        .min_by(f64::total_cmp)
+        super::frame::common::deadline(self.app.rt(), self.in_canvas.earliest_deadline())
     }
 
     /// Evaluates [`super::web_math::present::decide_web_frame_path`] at `WebFrameHost::gate`,

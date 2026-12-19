@@ -308,6 +308,7 @@ fn driver<R>(
 /// `crates/rune`'s `web_math`, `clipboard`, and `rune_runtime_a11y` web extension helpers
 /// without violating the orphan rule (`E0116`).
 pub(super) trait WebAppExt {
+    fn begin_web_session(&mut self, now: Instant);
     fn frame(&mut self, dt: f64) -> bool;
     fn covered_wake(&mut self) -> bool;
     fn poll_hidden(&mut self) -> bool;
@@ -317,7 +318,7 @@ pub(super) trait WebAppExt {
         input: super::web_math::raf_wake::WebAppWakeInput,
         poll_scope: impl FnOnce(&mut dyn FnMut() -> Option<bool>) -> Option<bool>,
     ) -> super::web_math::raf_wake::WebAppWakeOutcome;
-    fn clock_advance(&mut self, clock: &mut FrameClock, at: Instant, compositing: bool) -> (bool, f64);
+    fn clock_advance(&mut self, clock: &mut FrameClock, at: Instant) -> (bool, f64);
     fn content_height(&mut self) -> f32;
     fn copy_text(&mut self) -> Option<String>;
     fn cancel_frame_captures(&mut self, error: crate::CaptureError);
@@ -402,6 +403,13 @@ pub(super) trait WebAppExt {
 }
 
 impl WebAppExt for dyn WebApp + '_ {
+    fn begin_web_session(&mut self, now: Instant) {
+        let rt = self.rt_mut();
+        rt.wall_start = Some(now);
+        rt.set_os_drag(false);
+        rt.frame.set_record_events(false);
+    }
+
     fn frame(&mut self, dt: f64) -> bool {
         driver(self, |rt, app| rt.frame(app, dt))
     }
@@ -426,7 +434,8 @@ impl WebAppExt for dyn WebApp + '_ {
         driver(self, |rt, app| super::web_math::raf_wake::apply_web_app_wake_with(rt, app, input, poll_scope))
     }
 
-    fn clock_advance(&mut self, clock: &mut FrameClock, at: Instant, compositing: bool) -> (bool, f64) {
+    fn clock_advance(&mut self, clock: &mut FrameClock, at: Instant) -> (bool, f64) {
+        let compositing = self.compositor_animating();
         driver(self, |rt, app| clock.advance_core(rt, app, at, compositing))
     }
 

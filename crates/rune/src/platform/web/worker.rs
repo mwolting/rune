@@ -1,9 +1,18 @@
 //! Single-canvas application shell for a dedicated worker. No document window or event loop.
 use super::{
     app::{PendingApp, WebApp, WebAppExt as _},
+    frame::common,
     full_faces, page_fonts, platform,
 };
-use crate::{Env, frame::clock::FrameClock, time::Instant};
+use crate::{
+    Env,
+    frame::{
+        clock::FrameClock,
+        host_step::{self, Acquire, FrameHost, Gate, RenderPrep, StepInfo},
+    },
+    runtime::RuntimeCore,
+    time::Instant,
+};
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -91,9 +100,8 @@ pub(super) fn start(pending: PendingApp) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Surface {
-    Starting,
     Cpu,
     Gpu,
 }
@@ -105,7 +113,7 @@ struct Session {
     viewport: Viewport,
     renderer: render::Renderer,
     input: input::Input,
-    surface: Surface,
+    surface: Option<Surface>,
     key: String,
     ready: Option<crate::app::OnWindow>,
     late_fonts: Vec<String>,
@@ -122,10 +130,12 @@ fn install(mut pending: PendingApp, fonts: Vec<Vec<u8>>) -> Result<(), JsValue> 
     let key = pending.window_key.clone();
     let ready = pending.on_ready.take();
     let late_fonts = std::mem::take(&mut pending.late_font_urls);
-    for font in std::mem::take(&mut pending.on_demand_fonts) {
-        crate::text::register_lazy_font_with(font);
-    }
-    full_faces::install_on_demand(false, Some(key.clone()), wake);
+    full_faces::install_on_demand(
+        std::mem::take(&mut pending.on_demand_fonts),
+        false,
+        Some(key.clone()),
+        wake,
+    );
     let cpu_only = pending
         .cpu_first
         .resolve(super::cpu_first_asked().as_deref())
@@ -135,10 +145,8 @@ fn install(mut pending: PendingApp, fonts: Vec<Vec<u8>>) -> Result<(), JsValue> 
         .start(fonts, viewport.logical(), env, waker.clone(), waker)
         .app;
     let now = Instant::now();
+    app.begin_web_session(now);
     let rt = app.rt_mut();
-    rt.wall_start = Some(now);
-    rt.set_os_drag(false);
-    rt.frame.set_record_events(false);
     crate::render::cpu_boot::attach_text(&mut rt.text.atlas);
     super::draw::sync_rt_cpu(rt, None);
     super::input::configure_runtime_policies(rt);
@@ -151,13 +159,15 @@ fn install(mut pending: PendingApp, fonts: Vec<Vec<u8>>) -> Result<(), JsValue> 
         viewport,
         renderer: render::Renderer::new(cpu, gpu, cpu_only),
         input: input::Input::default(),
-        surface: Surface::Starting,
+        surface: None,
         key,
         ready,
         late_fonts,
     }));
     let frames = session.clone();
-    let frame = Closure::<dyn FnMut()>::new(move || frames.borrow_mut().frame());
+    let frame = Closure::<dyn FnMut()>::new(move || {
+        host_step::run(&mut *frames.borrow_mut());
+    });
     js_sys::Reflect::set(&host, &"frame".into(), &frame.into_js_value())?;
     let event = Closure::<dyn FnMut(JsValue)>::new(move |value| session.borrow_mut().event(value));
     js_sys::Reflect::set(&host, &"event".into(), &event.into_js_value())?;
@@ -194,47 +204,91 @@ impl Session {
         wake();
     }
 
-    fn frame(&mut self) {
-        if self.shared.quitting.load(Ordering::Acquire) {
+    fn schedule(&mut self, animating: bool) {
+        let compositing = self.app.compositor_animating();
+        let rt = self.app.rt_mut();
+        rt.schedule_pending_wakes();
+        if rt.take_urgent_frame()
+            || rt.needs_commit()
+            || common::wants_frame(rt, animating, compositing)
+        {
+            wake();
             return;
         }
-        let requests = self.shared.take_window();
-        super::warn_native_window(&requests);
+        let delay = common::deadline(rt, None)
+            .zip(rt.wall_start)
+            .map(|(due, start)| (due - start.elapsed().as_secs_f64()) * 1000.);
+        sleep_until(delay.unwrap_or(f64::INFINITY));
+    }
+}
+
+impl FrameHost for Session {
+    type Drawable = ();
+    type Prepared = Surface;
+
+    fn gate(&mut self) -> Gate {
+        if self.shared.quitting.load(Ordering::Acquire) {
+            return Gate::Skip;
+        }
+        super::warn_native_window(&self.shared.take_window());
         self.app.drain_updates();
-        if !self.shared.is_visible() && self.surface != Surface::Starting {
+        if !self.shared.is_visible() && self.surface.is_some() {
             self.app.covered_wake();
             self.input.sync(&mut *self.app);
-            return;
+            return Gate::Skip;
         }
-        let compositing = self.app.compositor_animating();
-        let (animating, _) = self
-            .app
-            .clock_advance(&mut self.clock, Instant::now(), compositing);
+        Gate::Draw
+    }
+
+    fn acquire(&mut self) -> Acquire<()> {
+        Acquire::Ready(())
+    }
+
+    fn step_runtime(&mut self) -> StepInfo {
+        let now = Instant::now();
+        let mut info = common::step(&mut *self.app, &mut self.clock, now);
+        info.update_ms = now.elapsed().as_secs_f64() * 1000.0;
+        info
+    }
+
+    fn sync_after_step(&mut self, _: &mut StepInfo) {
+        self.input.sync(&mut *self.app);
+    }
+
+    fn prepare_render(&mut self, _: (), info: &mut StepInfo) -> RenderPrep<Surface> {
+        // Prepare the offscreen canvas before exposing it. Pending validation,
+        // zero damage and rebuilds must not count as a presentation.
         let v = &self.viewport;
-        let gpu = match self
+        match self
             .renderer
-            .draw(&mut *self.app, v.width, v.height, v.scale)
+            .draw(&mut *self.app, v.width, v.height, v.scale, info)
         {
-            Ok(Some(gpu)) => gpu,
+            Ok(Some(surface)) => RenderPrep::Ready(surface),
             Ok(None) => {
-                self.input.sync(&mut *self.app);
-                self.schedule(animating);
-                return;
+                self.schedule(info.animating);
+                RenderPrep::Abort
             }
             Err(error) => {
                 send("error", error.into());
-                return;
+                RenderPrep::Abort
             }
-        };
-        self.clock.presented_core(self.app.rt_mut(), Instant::now());
-        self.input.sync(&mut *self.app);
-        self.app.inspect_frame();
-        if self.surface == Surface::Starting {
+        }
+    }
+
+    fn render(&mut self, _: &mut Surface, _: &StepInfo) -> bool {
+        self.app.compositor_animating()
+    }
+
+    fn submit_and_present(&mut self, surface: Surface, _: &StepInfo) -> Instant {
+        if Some(surface) != self.surface {
+            match surface {
+                Surface::Gpu => send("gpu", JsValue::NULL),
+                Surface::Cpu if self.surface == Some(Surface::Gpu) => send("cpu", JsValue::NULL),
+                _ => {}
+            }
+        }
+        if self.surface.is_none() {
             send("ready", JsValue::NULL);
-            if let Some(mut ready) = self.ready.take() {
-                let handle = crate::WindowHandle::new(&self.key);
-                rune_core::web_promise::spawn_local(async move { ready(&handle) });
-            }
             full_faces::fetch(
                 std::mem::take(&mut self.late_fonts),
                 false,
@@ -242,43 +296,21 @@ impl Session {
                 wake,
             );
         }
-        if gpu && self.surface != Surface::Gpu {
-            send("gpu", JsValue::NULL)
-        }
-        if !gpu && self.surface == Surface::Gpu {
-            send("cpu", JsValue::NULL)
-        }
-        self.surface = if gpu { Surface::Gpu } else { Surface::Cpu };
-        self.schedule(animating);
+        self.surface = Some(surface);
+        Instant::now()
     }
 
-    fn schedule(&mut self, animating: bool) {
-        let compositing = self.app.compositor_animating();
-        let rt = self.app.rt_mut();
-        rt.schedule_pending_wakes();
-        if animating
-            || compositing
-            || rt.retained_present_animating()
-            || rt.needs_commit()
-            || rt.live_pending()
-        {
-            wake();
-        } else {
-            let now = Instant::now();
-            let elapsed = now
-                .saturating_duration_since(rt.wall_start.unwrap_or(now))
-                .as_secs_f64();
-            let timer = rt.wake_deadline().map(|t| t - elapsed);
-            let motion = rt
-                .retained_present_wake_deadline()
-                .map(|at| at.saturating_duration_since(now).as_secs_f64());
-            sleep_until(
-                timer
-                    .into_iter()
-                    .chain(motion)
-                    .fold(f64::INFINITY, f64::min)
-                    * 1000.,
-            );
+    fn present_targets(&mut self) -> (Option<&mut FrameClock>, &mut RuntimeCore) {
+        (Some(&mut self.clock), self.app.rt_mut())
+    }
+
+    fn settle(&mut self, _: Instant, info: &StepInfo) {
+        common::presented(self.app.rt_mut());
+        self.app.inspect_frame();
+        if let Some(mut ready) = self.ready.take() {
+            let handle = crate::WindowHandle::new(&self.key);
+            rune_core::web_promise::spawn_local(async move { ready(&handle) });
         }
+        self.schedule(info.animating);
     }
 }

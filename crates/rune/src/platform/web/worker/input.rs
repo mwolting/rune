@@ -1,13 +1,13 @@
 //! Dispatches the page's input messages into the worker-owned runtime.
 
 use rune_window::dpi::PhysicalPosition;
-use rune_window::event::{DeviceId, MouseScrollDelta, Touch, TouchPhase};
+use rune_window::event::{DeviceId, MouseButton, MouseScrollDelta, Touch, TouchPhase};
 use rune_window::keyboard::ModifiersState;
 use wasm_bindgen::JsValue;
 
 use super::super::{
     app::{WebApp, WebAppExt as _},
-    platform,
+    input, platform, pointer_telemetry, web_math,
 };
 use super::{get, send};
 use crate::el::PointerTelemetry;
@@ -117,35 +117,35 @@ impl Input {
             return;
         }
 
-        let prev = app.rt_mut().replace_pointer_telemetry(Some(telemetry));
-        if phase == TouchPhase::Moved {
-            app.with_driver(&mut |rt, driver| {
-                rt.observe_window_pointer(driver, x, y);
-            });
-        } else if let Some(button) = pointer_button(event) {
-            let pressed = phase == TouchPhase::Started;
-            if let Some((x, y)) = app.map_window_point(x, y) {
-                let input = host_events::MouseButtonInput {
-                    x,
-                    y,
-                    button,
-                    pressed,
-                    mods,
-                    ctrl_click_is_secondary: app.rt().key_platform().mac(),
-                    queue_mods_on_primary_down: true,
-                };
-                app.mouse_button(input, &mut self.control_click);
-            } else if !pressed {
-                let secondary =
-                    button == PointerButton::Primary && std::mem::take(&mut self.control_click);
-                app.release_off_plane(if secondary {
-                    PointerButton::Secondary
-                } else {
-                    button
+        pointer_telemetry::with_pointer_telemetry(app, Some(telemetry), |app| {
+            if phase == TouchPhase::Moved {
+                app.with_driver(&mut |rt, driver| {
+                    rt.observe_window_pointer(driver, x, y);
                 });
+            } else if let Some(button) = pointer_button(event) {
+                let pressed = phase == TouchPhase::Started;
+                if let Some((x, y)) = app.map_window_point(x, y) {
+                    let input = host_events::MouseButtonInput {
+                        x,
+                        y,
+                        button,
+                        pressed,
+                        mods,
+                        ctrl_click_is_secondary: app.rt().key_platform().mac(),
+                        queue_mods_on_primary_down: true,
+                    };
+                    app.mouse_button(input, &mut self.control_click);
+                } else if !pressed {
+                    let secondary =
+                        button == PointerButton::Primary && std::mem::take(&mut self.control_click);
+                    app.release_off_plane(if secondary {
+                        PointerButton::Secondary
+                    } else {
+                        button
+                    });
+                }
             }
-        }
-        app.rt_mut().replace_pointer_telemetry(prev);
+        });
     }
 
     fn wheel(&mut self, app: &mut dyn WebApp, event: &JsValue) {
@@ -167,7 +167,7 @@ impl Input {
             rt.observe_pointer(driver, vx, vy);
             let mac = rt.key_platform().mac();
             let input = if mode == 2.0 {
-                host_events::wheel_page_input(rt, dx, dy, mods, !mac && mods.shift && !mods.ctrl)
+                input::page_wheel_input(rt, dx, dy, mods, mac)
             } else {
                 let delta = if mode == 1.0 {
                     MouseScrollDelta::LineDelta(dx, dy)
@@ -290,11 +290,8 @@ impl Input {
     fn focus(&mut self, app: &mut dyn WebApp, focused: bool) {
         app.set_window_focus(focused);
         if !focused {
-            self.mods = ModifiersState::empty();
-            self.control_click = false;
             self.composition = Composition::Idle;
-            app.rt_mut()
-                .set_key_modifier_state(crate::KeyModifierState::default());
+            input::reset_on_blur(app.rt_mut(), &mut self.mods, &mut self.control_click);
         }
     }
 
@@ -365,18 +362,20 @@ fn pointer_button(event: &JsValue) -> Option<PointerButton> {
     if button < 0.0 || button > f64::from(u16::MAX) || button.fract() != 0.0 {
         return None;
     }
-    Some(match button as u16 {
-        0 => PointerButton::Primary,
-        1 => PointerButton::Middle,
-        2 => PointerButton::Secondary,
-        3 => PointerButton::Back,
-        4 => PointerButton::Forward,
-        button => PointerButton::Other(button),
-    })
+    let button = match button as u16 {
+        0 => MouseButton::Left,
+        1 => MouseButton::Middle,
+        2 => MouseButton::Right,
+        3 => MouseButton::Back,
+        4 => MouseButton::Forward,
+        button => MouseButton::Other(button),
+    };
+    Some(crate::window::pointer_button(button))
 }
 
 fn telemetry(event: &JsValue, kind: PointerKind, zoom: f32) -> PointerTelemetry {
-    let id = get(event, "pointerId").as_f64().unwrap_or_default() as i32 as u32 as u64;
+    let raw_id = get(event, "pointerId").as_f64().unwrap_or_default() as i32;
+    let id = web_math::pointer_telemetry::normalize_web_pointer_id_i32(raw_id);
     if kind == PointerKind::Mouse {
         return PointerTelemetry::mouse_with_id(id);
     }

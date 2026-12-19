@@ -209,11 +209,8 @@ impl Browser {
         let on_ready = pending.on_ready.take();
         let on_frame_encoded = pending.on_frame_encoded.take();
         let late_fonts = std::mem::take(&mut pending.late_font_urls);
-        for font in std::mem::take(&mut pending.on_demand_fonts) {
-            crate::text::register_lazy_font_with(font);
-        }
         let on_demand_proxy = self.proxy.clone();
-        full_faces::install_on_demand(!self.document, Some(window_key.clone()), move || {
+        full_faces::install_on_demand(std::mem::take(&mut pending.on_demand_fonts), !self.document, Some(window_key.clone()), move || {
             on_demand_proxy.send_event(Wake::App).ok();
             on_demand_proxy.send_event(Wake::Islands).ok();
         });
@@ -313,14 +310,9 @@ impl Browser {
             }
         }
         let now = Instant::now();
-        {
-            let rt = app.rt_mut();
-            rt.set_os_drag(false);
-            rt.set_pointer_lock_policy(crate::runtime::LockPolicy::Async);
-            rt.wall_start = Some(now);
-            rt.host.open_urls_natively = true;
-            rt.frame.set_record_events(false);
-        }
+        app.begin_web_session(now);
+        app.rt_mut().set_pointer_lock_policy(crate::runtime::LockPolicy::Async);
+        app.rt_mut().host.open_urls_natively = true;
         let mut clipboard = crate::clipboard::Client::default();
         clipboard.connect(wake.clone());
         let mut frame_capture = crate::frame::capture::CaptureClient::default();

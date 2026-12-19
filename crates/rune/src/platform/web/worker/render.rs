@@ -2,40 +2,23 @@
 
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
-use wasm_bindgen::{JsCast, prelude::*};
+use wasm_bindgen::JsCast;
 use web_sys::{ImageData, OffscreenCanvas, OffscreenCanvasRenderingContext2d};
 
-use super::super::{
-    app::{CompositorFrame, WebApp},
-    draw, gpu, health, web_math,
+use super::super::cpu_canvas::{
+    paint::CpuPaintTarget,
+    upload::{UploadError, upload_rects},
 };
-use crate::{
-    frame::{compositor::CpuCompositorArgs, host_step},
-    render::{
-        Gpu, Renderer as GpuRenderer,
-        cpu_boot::{self, CpuPainter, NeedsGpu, Painted, Scene, Target},
-    },
-    time::{Instant, now},
+use super::super::{app::WebApp, draw, gpu, health, web_math};
+use super::{StepInfo, Surface};
+use crate::render::{
+    Gpu, Renderer as GpuRenderer,
+    cpu_boot::{self, CpuPainter},
 };
-
-#[wasm_bindgen(module = "/src/platform/web/cpu_canvas.js")]
-extern "C" {
-    #[wasm_bindgen(catch, js_name = putRgbaStrip)]
-    fn put_rgba_strip(
-        ctx: &OffscreenCanvasRenderingContext2d,
-        image: &ImageData,
-        rgba_bytes: &[u8],
-        x: u32,
-        y: u32,
-        width: u32,
-        height: u32,
-    ) -> Result<bool, JsValue>;
-}
 
 pub(super) struct Renderer {
     cpu: Result<CpuSurface, &'static str>,
     gpu: GpuState,
-    last_draw: Option<Instant>,
 }
 
 type InitResult = Result<Box<GpuSurface>, String>;
@@ -56,27 +39,21 @@ impl Renderer {
             } else {
                 GpuState::Start(gpu)
             },
-            last_draw: None,
         }
     }
 
-    /// Returns the canvas that received a visible frame (`true` for GPU), if any.
+    /// Returns the canvas that received a visible frame, if any.
     pub(super) fn draw(
         &mut self,
         app: &mut dyn WebApp,
         width: u32,
         height: u32,
         scale: f32,
-    ) -> Result<Option<bool>, String> {
+        info: &StepInfo,
+    ) -> Result<Option<Surface>, String> {
         if width == 0 || height == 0 {
             return Ok(None);
         }
-        let at = now();
-        let dt = self.last_draw.replace(at).map_or(0.0, |previous| {
-            at.saturating_duration_since(previous)
-                .as_secs_f64()
-                .min(crate::frame::clock::MAX_GAP)
-        });
         let size = (width, height);
 
         if let GpuState::Start(canvas) = &self.gpu {
@@ -106,12 +83,12 @@ impl Renderer {
             };
         }
         if let GpuState::Ready(side) = &mut self.gpu {
-            match side.draw(app, size, dt) {
+            match side.draw(app, size, info) {
                 Ok(GpuDraw::Presented) => {
                     if let Ok(cpu) = &mut self.cpu {
                         cpu.backing = None;
                     }
-                    return Ok(Some(true));
+                    return Ok(Some(Surface::Gpu));
                 }
                 Ok(GpuDraw::PaintCpu) => {}
                 Ok(GpuDraw::Rebuild) => return Ok(None),
@@ -141,9 +118,9 @@ impl Renderer {
             .cpu
             .as_mut()
             .map_err(|error| (*error).to_owned())
-            .and_then(|cpu| cpu.draw(app, size, scale, dt));
+            .and_then(|cpu| cpu.draw(app, size, scale, info));
         match drawn {
-            Ok(true) => Ok(Some(false)),
+            Ok(true) => Ok(Some(Surface::Cpu)),
             Ok(false) => Ok(None),
             Err(error) if cpu_only => Err(error),
             Err(_) => Ok(None),
@@ -185,11 +162,9 @@ impl CpuSurface {
         app: &mut dyn WebApp,
         (w, h): (u32, u32),
         scale: f32,
-        dt: f64,
+        info: &StepInfo,
     ) -> Result<bool, String> {
-        use web_math::cpu_canvas::{
-            cpu_strip_height, dirty_rect_strip_slices, swizzle_bgra_strip_to_rgba,
-        };
+        use web_math::cpu_canvas::cpu_strip_height;
 
         if self
             .backing
@@ -217,8 +192,20 @@ impl CpuSurface {
             });
         }
         let backing = self.backing.as_mut().expect("CPU backing initialized");
-        let painted = backing
-            .paint(app, dt)
+        backing.painter.fill_masks(&mut app.rt_mut().text.atlas);
+        let mut target = CpuPaintTarget {
+            painter: &mut backing.painter,
+            pixels: &mut backing.pixels,
+            size: backing.size,
+            transparent: app.rt().transparent,
+        };
+        let has_compositor = app.has_compositor();
+        let result = if has_compositor && app.compositor_supports_cpu() {
+            target.paint_compositor(app, info.dt, info.update_ms, None, Some(|| super::wake()))
+        } else {
+            target.paint_scene(app.rt(), has_compositor, None, backing.size, None)
+        };
+        let (painted, _, _) = result
             .map_err(|reason| format!("worker CPU canvas could not paint ({})", reason.name()))?;
         let resized = self.canvas.width() != w || self.canvas.height() != h;
         if self.canvas.width() != w {
@@ -234,37 +221,23 @@ impl CpuSurface {
         } else {
             &painted.rects
         };
-        let transparent = app.rt().transparent;
-        for &rect in rects {
-            for upload in dirty_rect_strip_slices(w, h, rect, backing.strip.height()) {
-                let Some(len) = swizzle_bgra_strip_to_rgba(
-                    &backing.pixels[upload.byte_start..upload.byte_end],
-                    w,
-                    upload.x0,
-                    upload.rw,
-                    upload.rh,
-                    transparent,
-                    &mut backing.rgba,
-                ) else {
-                    backing.painter.forget();
-                    return Err("worker CPU canvas could not convert pixels".into());
-                };
-                if !matches!(
-                    put_rgba_strip(
-                        &self.ctx,
-                        &backing.strip,
-                        &backing.rgba[..len],
-                        upload.x0,
-                        upload.y0,
-                        upload.rw,
-                        upload.rh
-                    ),
-                    Ok(true)
-                ) {
-                    backing.painter.forget();
-                    return Err("worker CPU canvas could not upload pixels".into());
-                }
+        if let Err(error) = upload_rects(
+            self.ctx.as_ref(),
+            &backing.strip,
+            &backing.pixels,
+            &mut backing.rgba,
+            (w, h),
+            rects,
+            cpu_strip_height(w, h, true),
+            app.rt().transparent,
+            false,
+        ) {
+            backing.painter.forget();
+            return Err(match error {
+                UploadError::Convert => "worker CPU canvas could not convert pixels",
+                UploadError::Put => "worker CPU canvas could not upload pixels",
             }
+            .into());
         }
         let rt = app.rt_mut();
         backing
@@ -272,65 +245,6 @@ impl CpuSurface {
             .sync_resident_caches(&mut rt.text.atlas.resident_caches);
         rt.record_presented_damage_u32_at_scale(rects, scale);
         Ok(!rects.is_empty())
-    }
-}
-
-impl CpuBacking {
-    fn paint(&mut self, app: &mut dyn WebApp, dt: f64) -> Result<Painted, NeedsGpu> {
-        use web_math::cpu_canvas::{WebCpuNeedsGpuAction, classify_cpu_needs_gpu};
-
-        let (w, h) = self.size;
-        self.painter.fill_masks(&mut app.rt_mut().text.atlas);
-        let mut paint = |degraded| {
-            if app.has_compositor() && app.compositor_supports_cpu() {
-                let outcome = app.render_cpu_compositor(CpuCompositorArgs {
-                    painter: &mut self.painter,
-                    pixels: &mut self.pixels,
-                    size: self.size,
-                    stride: w as usize * 4,
-                    lcd: !app.rt().transparent && app.rt().text.atlas.lcd,
-                    degraded,
-                    dt,
-                    update_ms: 0.0,
-                });
-                if outcome.animating {
-                    super::wake();
-                }
-                return outcome.painted;
-            }
-            let rt = app.rt();
-            let mut scene = Scene::new(
-                &rt.instances,
-                &rt.text.atlas,
-                &rt.images,
-                self.size,
-                rt.clear_color_for([w as f32, h as f32]),
-            )
-            .srgb_blend(rt.srgb_blend())
-            .fade_stops(rt.fade_stops())
-            .backdrop_filters(rt.backdrop_filters())
-            .effect_backdrops(rt.effect_backdrops())
-            .native_surfaces(!rt.surfaces.is_empty())
-            .compositor(app.has_compositor())
-            .font_smoothing(rt.font_smoothing())
-            .degraded(degraded);
-            if rt.transparent {
-                scene = scene.lcd(false);
-            }
-            self.painter
-                .paint(&scene, &mut Target::new(&mut self.pixels, w, h))
-        };
-        match paint(false) {
-            Err(why)
-                if matches!(
-                    classify_cpu_needs_gpu(why),
-                    WebCpuNeedsGpuAction::PaintDegraded(_)
-                ) =>
-            {
-                paint(true)
-            }
-            result => result,
-        }
     }
 }
 
@@ -363,7 +277,12 @@ enum GpuDraw {
 }
 
 impl GpuSurface {
-    fn draw(&mut self, app: &mut dyn WebApp, size: (u32, u32), dt: f64) -> Result<GpuDraw, String> {
+    fn draw(
+        &mut self,
+        app: &mut dyn WebApp,
+        size: (u32, u32),
+        info: &StepInfo,
+    ) -> Result<GpuDraw, String> {
         if self.gpu.is_lost() {
             return Err("WebGPU device lost".into());
         }
@@ -399,7 +318,7 @@ impl GpuSurface {
             ));
         }
         if matches!(self.handover, Handover::Active) {
-            self.submit(app, size, dt)?;
+            self.submit(app, size, info)?;
             app.rt_mut()
                 .record_gpu_present_damage(None, Some("worker whole frame"));
             return Ok(GpuDraw::Presented);
@@ -407,7 +326,7 @@ impl GpuSurface {
 
         let scopes =
             health::push_owned_scopes(&self.gpu.device).ok_or("WebGPU error scopes unavailable")?;
-        let submitted = self.submit(app, size, dt);
+        let submitted = self.submit(app, size, info);
         let check = Rc::new(Cell::new(FrameCheck::Pending));
         let pending = Rc::downgrade(&check);
         let queue = self.gpu.queue.clone();
@@ -432,7 +351,12 @@ impl GpuSurface {
         Ok(GpuDraw::PaintCpu)
     }
 
-    fn submit(&mut self, app: &mut dyn WebApp, size: (u32, u32), dt: f64) -> Result<(), String> {
+    fn submit(
+        &mut self,
+        app: &mut dyn WebApp,
+        size: (u32, u32),
+        info: &StepInfo,
+    ) -> Result<(), String> {
         if matches!(self.handover, Handover::FirstFrame)
             || (self.config.width, self.config.height) != size
         {
@@ -449,48 +373,35 @@ impl GpuSurface {
             }
             status => return Err(format!("WebGPU canvas acquisition failed ({status:?})")),
         };
-        let target = frame.texture.create_view(&rune_gpu::TextureViewDescriptor {
-            format: (self.renderer.format() != self.config.format)
-                .then_some(self.renderer.format()),
-            ..Default::default()
-        });
-        let (device, queue) = (&self.gpu.device, &self.gpu.queue);
+        let target = gpu::frame::target_view(&frame, self.config.format, self.renderer.format());
+        let gpu = &self.gpu;
         let renderer = &mut self.renderer;
         let rt = app.rt_mut();
-        renderer.upload_images(device, queue, &mut rt.images);
-        #[cfg(feature = "native-surface")]
-        crate::render::runtime_hooks::prepare_gpu_surfaces(renderer, device, queue, rt, size);
-        renderer.set_frame_wake(rt.live_wake());
-        host_step::watch_element_shaders(renderer, &self.gpu, rt);
-        host_step::sync_effect_slices(renderer, rt);
+        gpu::frame::prepare_resources(renderer, gpu, rt, size);
+        gpu::frame::watch_shaders(renderer, gpu, rt);
+        crate::frame::host_step::sync_effect_slices(renderer, rt);
         let mut encoder = renderer
             .core
-            .create_command_encoder(device, &Default::default());
-        if app.has_compositor() {
-            let format = renderer.format();
-            if app.render_compositor(CompositorFrame {
-                device,
-                queue,
-                encoder: &mut encoder,
-                target: &target,
-                format,
+            .create_command_encoder(&gpu.device, &Default::default());
+        if gpu::frame::encode(
+            renderer,
+            gpu,
+            app,
+            &mut encoder,
+            &target,
+            gpu::frame::Params {
                 size,
-                dt,
-                update_ms: 0.0,
-                ui: renderer,
-            }) {
-                super::wake();
-            }
-        } else {
-            let rt = app.rt_mut();
-            let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
-            host_step::draw_ui(renderer, &self.gpu, &mut encoder, &target, rt, size, clear);
+                dt: info.dt,
+                update_ms: info.update_ms,
+                allow_compositor: true,
+            },
+        ) {
+            super::wake();
         }
-        if self.gpu.is_lost() {
+        if !gpu::frame::submit(renderer, gpu, encoder, |_| {}) {
             return Err("WebGPU device lost while encoding".into());
         }
-        renderer.core.submit_tracked(queue, encoder);
-        queue.present(frame);
+        gpu.queue.present(frame);
         Ok(())
     }
 }
@@ -527,31 +438,12 @@ async fn make_gpu(
     transparent: bool,
     features: rune_gpu::Features,
 ) -> InitResult {
-    health::ensure_web_host_services();
-    let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = rune_gpu::Backends::BROWSER_WEBGPU;
-    let instance = rune_gpu::Instance::new(desc);
-    let adapter = instance
-        .request_adapter(&web_math::adapter_options(None))
-        .await
-        .map_err(|e| e.to_string())?;
-    let (required_features, experimental_features) = crate::gpu::experimental::resolve(
-        adapter.features(),
-        features
-            | rune_gpu::Features::TEXTURE_COMPRESSION_BC
-            | rune_gpu::Features::TEXTURE_COMPRESSION_ASTC,
-    );
-    let (device, queue) = adapter
-        .request_device(&rune_gpu::DeviceDescriptor {
-            label: Some("rune worker"),
-            required_features,
-            experimental_features,
-            required_limits: Gpu::webgpu_required_limits_for(&adapter.limits(), required_features),
-            memory_hints: Default::default(),
-            trace: Default::default(),
-        })
-        .await
-        .map_err(|e| format!("WebGPU device: {e}"))?;
+    let gpu::WebGpuDevice {
+        instance,
+        adapter,
+        device,
+        queue,
+    } = gpu::request_webgpu_device(features, false, "rune worker", "WebGPU device").await?;
     let max_dim = device.limits().max_texture_dimension_2d;
     let surface = instance
         .create_surface(rune_gpu::SurfaceTarget::OffscreenCanvas(canvas))

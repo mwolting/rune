@@ -12,6 +12,7 @@ use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 use crate::window::Missed;
 use super::{Browser, Running, Wake, after, draw::HandingOver, full_faces, gpu::{self, Draw}, page_fonts, web_math::{self, handover_machine::{HandoverEffect, HandoverEvent, handover_gpu_flip_samples_presented}}};
+pub(super) mod common;
 mod loops;
 mod quiet;
 pub(super) use super::panic_hook::run_with_island_recovery;
@@ -218,26 +219,25 @@ impl FrameHost for WebFrameHost<'_> {
         } else {
             Err("")
         };
-        let (animating, dt) = if let Ok((patched, dt)) = stepped {
+        let mut info = if let Ok((patched, dt)) = stepped {
             let rt = self.r.app.rt();
             self.ran_loop_step = true;
             self.loop_needs_input_sync =
                 scroll_before || rt.a11y_scroll_active() || rt.cycle_shape_spliced();
             self.looped = (!patched.is_empty()).then_some(patched);
-            (rt.animating, dt)
+            StepInfo { runtime_animating: rt.animating, animating: rt.animating, dt, update_ms: 0.0, presents_at: None }
         } else {
             self.ran_loop_step = false;
             self.loop_needs_input_sync = false;
             self.looped = None;
             self.frame_decision = web_math::present::WebFrameDecision::Full;
-            let compositing = self.r.app.compositor_animating();
-            self.r.app.clock_advance(&mut self.r.clock, now, compositing)
+            common::step(&mut *self.r.app, &mut self.r.clock, now)
         };
         self.urgent_frame = self.r.app.rt_mut().take_urgent_frame();
-        let in_canvas_animating = self.r.in_canvas.step(dt);
-        self.in_canvas_animating = in_canvas_animating;
-        let animating = animating || in_canvas_animating;
-        StepInfo { runtime_animating: animating, animating, dt, update_ms: 0.0, presents_at: None }
+        self.in_canvas_animating = self.r.in_canvas.step(info.dt);
+        info.animating |= self.in_canvas_animating;
+        info.runtime_animating = info.animating;
+        info
     }
 
     fn post_step_check(&mut self, _info: &mut StepInfo) -> PostStepCheck {
@@ -655,15 +655,7 @@ impl FrameHost for WebFrameHost<'_> {
         let handing = matches!(self.r.draw, Draw::HandingOver(_));
         let comp_animating = self.r.app.compositor_animating();
         self.reconcile_presented_on_settle(info, comp_animating, checking);
-        let wants_frame = {
-            let rt = self.r.app.rt();
-            web_math::handover_machine::web_wants_frame(
-                info.animating || rt.tooltip_fading(),
-                rt.has_pending_input(),
-                rt.live_pending(),
-                comp_animating,
-            )
-        };
+        let wants_frame = common::wants_frame(self.r.app.rt(), info.animating, comp_animating);
         let pure_reclaim = self.pure_reclaim_stepped
             || (self.reclaimed_in_raf
                 && self.reclaim_was_untouched
@@ -684,8 +676,7 @@ impl FrameHost for WebFrameHost<'_> {
                 }
             }
             self.r.finish_in_canvas_present();
-            let rt = self.r.app.rt_mut();
-            for id in rt.take_after_presented() { rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None)); }
+            common::presented(self.r.app.rt_mut());
         }
         if self.r.app.rt_mut().apply_pending_cold_trim() {
             if let Some(side) = self.r.draw.gpu_mut() {
@@ -698,7 +689,7 @@ impl FrameHost for WebFrameHost<'_> {
             self.r.frame_cap.clear_deferred();
         } else if urgent_redraw {
             self.r.request_redraw_uncapped(self.window);
-        } else if wants_frame || rest_redraw || self.r.app.rt().text.has_retired_paragraphs() || self.r.app.rt().retained_present_animating() || self.r.in_canvas.wants_redraw() || self.r.app.rt().has_pending_input() || !self.r.frame_touch.is_untouched() {
+        } else if wants_frame || rest_redraw || self.r.in_canvas.wants_redraw() || self.r.app.rt().has_pending_input() || !self.r.frame_touch.is_untouched() {
             self.r.request_redraw_capped(self.window, submitted);
         } else {
             self.r.frame_cap.clear_deferred();

@@ -58,13 +58,14 @@ pub fn register_lazy_font_with(font: crate::text::LazyFont) {
     crate::text::register_lazy_font_with(font);
 }
 
-/// Installs the browser on-demand font fetcher hook once per page so `rune_text` dispatches
-/// deduplicated `fetch()` calls whenever a shaped run matches a registered `LazyFont`.
+/// Register every app's faces, but install the fetcher just once per WASM instance.
 pub(super) fn install_on_demand(
+    fonts: Vec<crate::text::LazyFont>,
     share: bool,
     window_key: Option<String>,
     wake: impl Fn() + Send + Sync + 'static,
 ) {
+    for font in fonts { register_lazy_font_with(font); }
     if ON_DEMAND_INSTALLED.swap(true, Ordering::AcqRel) {
         return;
     }
