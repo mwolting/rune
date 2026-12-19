@@ -1,3 +1,4 @@
+import { initialize } from './startup.mjs';
 import {
     VERSION, MAX_IMPORTS, MAX_PORTS, coalesceOutput, control, errorMessage, mailbox, object,
     validInput, validOutput, validPortName, validSize, validStartupData, validStartExport, validUrl,
@@ -99,7 +100,7 @@ export function installWorker(scope, load = url => import(url)) {
         phase = 'starting';
         try {
             if (!validInit(message, scope)) throw new Error('Invalid Rune worker launch message');
-            const { cpu, gpu, size, visible, focused, dark, startupData, startExport } = message;
+            const { cpu, gpu, size, visible, focused, dark, startupData } = message;
             const ports = Object.freeze(Object.assign(Object.create(null), message.ports));
             context = { cpu, gpu, ...size, visible, focused, dark, startupData, ports, send };
             Object.defineProperty(context, 'event', {
@@ -123,19 +124,8 @@ export function installWorker(scope, load = url => import(url)) {
                 scope.postMessage({ kind: 'startingApp' });
             });
             if (phase === 'stopped') return;
-            const app = await load(message.appUrl);
+            await initialize(message, load, () => phase === 'stopped');
             if (phase === 'stopped') return;
-            if (typeof app.default !== 'function') throw new TypeError('Rune worker app must export a wasm-bindgen initializer');
-            if (message.wasmUrl === null) await app.default();
-            else await app.default({ module_or_path: message.wasmUrl });
-            if (phase === 'stopped') return;
-            if (startExport !== null) {
-                if (!Object.hasOwn(app, startExport) || typeof app[startExport] !== 'function') {
-                    throw new TypeError(`Rune worker app must export a function named ${startExport}`);
-                }
-                await app[startExport]();
-                if (phase === 'stopped') return;
-            }
             phase = 'running';
             if (announcedReady) channel.send({ type: 'ready', value: null });
             channel.resume();

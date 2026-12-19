@@ -118,7 +118,7 @@ export function launchRuneWorker({
         if (phase !== 'fallback') return;
         let result;
         try {
-            result = fallback({ container, error });
+            result = fallback({ container, error }, () => phase === 'stopped');
         } catch (cause) {
             fallbackFailed(cause);
             return;
@@ -185,7 +185,8 @@ export function launchRuneWorker({
         root = document.createElement('div');
         root.tabIndex = 0;
         Object.assign(root.style, {
-            position: 'relative', width: '100%', height: '100%', overflow: 'hidden',
+            ...(container === document.body ? { position: 'fixed', inset: '0' } : { position: 'relative' }),
+            width: '100%', height: '100%', overflow: 'hidden',
             touchAction: 'none', userSelect: 'none',
         });
         const cpu = document.createElement('canvas');

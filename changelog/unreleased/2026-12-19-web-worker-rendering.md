@@ -1,1 +1,1 @@
-- Rune's dedicated web worker renderer paints into a CPU OffscreenCanvas during startup, then switches to WebGPU after a validated frame completes. CPU-only apps and workers that lose WebGPU render through the CPU canvas.
+- `scripts/web-build.sh --worker` runs single-canvas apps in a dedicated worker with CPU first paint and WebGPU handover. Custom hosts can import `launch` from the generated `rune.js` to choose a backend, preload extensions and transfer MessagePorts.
