@@ -9,8 +9,7 @@ a dirty-rect uploader for CPU-rendered frames, not a GPU renderer. It uses the s
 views, layout, glyph atlas and shaders as native. GPU initialization is asynchronous; the
 default runtime stays on the browser's main thread and requests frames only while work is pending.
 
-For a dedicated worker with its own WASM instance, see the [worker host API](docs/worker-host.md)
-and the [two-mode isolation demo](examples/web-hello/worker/README.md).
+For a dedicated worker with its own WASM instance, see the [worker host API](docs/worker-host.md).
 
 ## Build the example
 

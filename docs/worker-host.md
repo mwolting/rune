@@ -123,9 +123,6 @@ units, cursor strings to 512, and error messages to 2,048. The protocol stops th
 host on overflow or malformed packets. App-owned MessagePorts follow the app's
 own protocol and flow control.
 
-Run the device-free lifecycle tests with
-`node --test crates/rune/src/platform/web/worker/host.test.mjs`.
-
 ## Selecting a backend
 
 Copy `launch.mjs` alongside the four modules above. Use `launchRune` for a single
@@ -196,5 +193,19 @@ tabs may suspend worker rAF, including before readiness. Absolute URLs are safes
 for fonts and assets because relative fetches resolve against the worker script.
 Application JS imports must be safe to evaluate without Window or Document.
 
-See the [isolation lab](../examples/web-hello/worker/README.md) for browser
-compatibility, manual checks and reproducible device-free tests.
+## Browser verification
+
+Run the same application in worker and main modes on Chromium, Firefox and Safari.
+Use HTTPS or localhost. WebGPU availability depends on the worker, adapter and driver.
+
+- Check first paint with `RUNE_CPU_FIRST = 'only'` on the worker global, then with
+  the default policy. When WebGPU is available, check that the visible canvas
+  switches without a blank frame.
+- Resize, zoom and move between displays. Check pointer alignment, scrolling
+  and drag capture across the host boundary.
+- Focus an editor, commit and cancel IME composition, and test copy, cut and
+  paste. Switch tabs during input and check that focus and animation recover.
+- Pause animation and verify that frame requests stop after pending work settles.
+- In auto mode, fail a pre-start import and verify a single main launch. Fail
+  the app export separately and verify that the host reports the error without
+  restarting the app. Shut down and mount again with fresh ports.
